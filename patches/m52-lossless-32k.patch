@@ -1,0 +1,299 @@
+diff --git a/nord/draft.c b/nord/draft.c
+index 77be9ae..e46f760 100644
+--- a/nord/draft.c
++++ b/nord/draft.c
+@@ -2,0 +3 @@
++#include "probe.h"
+@@ -45,0 +47,72 @@
++// Included after MT and hrows in draft.c. No protocol changes.
++Probe52 probe52;
++extern int retry47;
++void init52(void) {
++    probe52.kv=flag52("NFA_M52B_KVONLY",1);
++    probe52.x=flag52("NFA_M52_X",0);
++}
++void begin52(int ring) {
++    probe52=(Probe52){.kv=probe52.kv,.x=probe52.x,.ring=ring};
++}
++void end52(const char *how,double decode) {
++    if (!flag52("NFA_M52_PROBE",0) && !probe52.x) return;
++    Probe52 t=probe52;
++    fprintf(stderr,"B1 {\"how\":\"%s\",\"ring\":%d,\"kv\":%d,\"x\":%d,"
++            "\"rows_pre\":%d,\"rows_post\":%d,\"checked\":%d,\"failed\":%d,"
++            "\"restored\":%d,\"retry\":%d,\"paused\":%d,\"slots\":%d,"
++            "\"catch_pre\":%.9f,\"catch_post\":%.9f,\"retry_time\":%.9f,"
++            "\"draft\":%.9f,\"scan\":%.9f,\"verify\":%.9f,\"decode\":%.9f}\n",
++            how,t.ring,t.kv,t.x,t.rows[0],t.rows[1],t.checked,t.failed,t.restored,
++            t.retry,t.paused,t.slots,t.catchup[0],t.catchup[1],t.retry_time,
++            t.draft,t.scan,t.verify,decode);
++    fflush(stderr);
++}
++static int guard52(const unsigned char *p,size_t n,int fill) {
++    for(size_t i=0;i<n;i++) if(p[i]!=fill) return 0;
++    return 1;
++}
++static void catch52(MT *x,const int *tok,const float *h,int n,int p) {
++    State *ms=x->ms;
++    probe52.rows[probe52.post]+=n;
++    if(!probe52.x) {
++        mtp_forward(x->m,ms,tok,h,n,p,NULL,0,NULL);
++        return;
++    }
++    if(n<1 || n>NORD_MAXT || p<0 || p>ms->max_ctx-n) abort();
++    // Two independent one-layer KV buffers with one guard row at each end.
++    // Real history supplies the byte reference, including the preceding row.
++    size_t row=(size_t)x->m->n_head_kv*x->m->head_dim*2;
++    size_t hist=row*p, bytes=row*n, span=hist+bytes+2*row;
++    unsigned char *buf=malloc(span*4);
++    if(!buf) abort();
++    uint16_t *live[]={ms->kc,ms->vc};
++    int kv=probe52.kv,mv=x->mv,bad=0;
++    for(int v=0;v<2;v++) {
++        State tmp=*ms;
++        unsigned char *dst[2];
++        for(int j=0;j<2;j++) {
++            unsigned char *base=buf+(2*v+j)*span;
++            dst[j]=base+row;
++            memset(base,0xd3,row);
++            memcpy(dst[j],live[j],hist);
++            memset(dst[j]+hist,v?0x55:0xaa,bytes);
++            memset(dst[j]+hist+bytes,0x3d,row);
++        }
++        tmp.kc=(uint16_t*)dst[0]; tmp.vc=(uint16_t*)dst[1];
++        probe52.kv=v;
++        mtp_forward(x->m,&tmp,tok,h,n,p,NULL,0,NULL);
++        bad|=tmp.n_past!=ms->n_past || x->mv!=mv;
++        for(int j=0;j<2;j++) {
++            bad|=!guard52(dst[j]-row,row,0xd3) || !guard52(dst[j]+hist+bytes,row,0x3d);
++            bad|=memcmp(dst[j],live[j],hist)!=0;
++            if(v) bad|=memcmp(dst[j]+hist,buf+j*span+row+hist,bytes)!=0;
++        }
++    }
++    for(int j=0;j<2;j++)
++        memcpy((unsigned char*)live[j]+hist,buf+(2*kv+j)*span+row+hist,bytes);
++    probe52.kv=kv;
++    probe52.checked+=n;
++    probe52.failed+=bad;
++    free(buf);
++}
++
+@@ -47 +120,3 @@
+-    for (int p = x->mv; p < np; p += NORD_MAXT) { int n = np - p < NORD_MAXT ? np - p : NORD_MAXT; mtp_forward(x->m, x->ms, ctx + p, hrows(x, p, n), n, p, NULL, 0, NULL); }
++    double start52=now_sec();
++    int mv=x->mv;
++    for (int p = x->mv; p < np; p += NORD_MAXT) { int n = np - p < NORD_MAXT ? np - p : NORD_MAXT; catch52(x,ctx+p,hrows(x,p,n),n,p); }
+@@ -48,0 +124,6 @@
++    if (mv<np) {
++        double dt=now_sec()-start52;
++        probe52.catchup[probe52.post]+=dt;
++        if (retry47) { probe52.retry++; probe52.retry_time+=dt; }
++        if (probe52.x && x->mv!=np) probe52.failed++;
++    }
+@@ -61,0 +143 @@
++    probe52.drafting=1;
+@@ -76,0 +159,2 @@
++    probe52.drafting=0;
++    probe52.draft+=now_sec()-t0;
+@@ -162 +246,9 @@
+-    if (s->h_out && x->mv > 0) memcpy(hrow(x, x->mv - 1), s->h_out, (size_t)x->HE * 4); }
++    if (s->h_out && x->mv > 0) memcpy(hrow(x, x->mv - 1), s->h_out, (size_t)x->HE * 4);
++    if(probe52.x){
++        size_t bytes=(size_t)x->mv*x->m->n_head_kv*x->m->head_dim*2;
++        probe52.restored++;
++        if(x->mv!=s->n_past || x->ms->n_past!=x->mv ||
++           memcmp(hrow(x,x->mv-1),s->h_out,(size_t)x->HE*4) ||
++           memcmp(x->ms->kc,s->kc,bytes) || memcmp(x->ms->vc,s->vc,bytes)) probe52.failed++;
++    }
++}
+diff --git a/nord/forward.c b/nord/forward.c
+index f7c5d1a..08e2c8e 100644
+--- a/nord/forward.c
++++ b/nord/forward.c
+@@ -3,0 +4 @@
++#include "probe.h"
+@@ -217 +218,5 @@
+-State *state_new(const Model *m, int max_ctx) {
++enum { RAW52 = 32 };
++_Static_assert(RAW52 >= NORD_MAXV + 3 && !(RAW52 & (RAW52-1)), "tail + speculative rows");
++static inline int stride52(const State *s) { return s->ik_ring ? RAW52 : s->max_ctx; }
++static inline int row52(const State *s, int i) { return s->ik_ring ? i & (RAW52-1) : i; }
++static State *alloc52(const Model *m, int max_ctx, int live) {
+@@ -231 +236,2 @@
+-        STATE_ALLOC(ik, (size_t)na * max_ctx * m->idx_dim);
++        s->ik_ring = live && m->qsa == 4 && max_ctx > RAW52;
++        STATE_ALLOC(ik, (size_t)na * stride52(s) * m->idx_dim);
+@@ -242,0 +249,2 @@
++State *state_new(const Model *m, int max_ctx) { return alloc52(m, max_ctx, 0); }
++State *state_live52(const Model *m, int max_ctx) { return alloc52(m, max_ctx, 1); }
+@@ -865 +873 @@
+-    uint16_t *ik = st->ik + (size_t)ai * st->max_ctx * D, *ikp = st->ikp + (size_t)ai * (st->max_ctx / P + 1) * D;
++    uint16_t *ik = st->ik + (size_t)ai * stride52(st) * D, *ikp = st->ikp + (size_t)ai * (st->max_ctx / P + 1) * D;
+@@ -869 +877 @@
+-        for (int i = 0; i < D; i++) ik[(size_t)pos * D + i] = f32_to_fp16(k[i]);
++        for (int i = 0; i < D; i++) ik[(size_t)row52(st,pos) * D + i] = f32_to_fp16(k[i]);
+@@ -872 +880 @@
+-        for (int i = 0; i < D; i++) { float a = 0; for (int j = 0; j < P; j++) a += fp16_to_f32(ik[(size_t)(first + j) * D + i]); pk[i] = a / P; }
++        for (int i = 0; i < D; i++) { float a = 0; for (int j = 0; j < P; j++) a += fp16_to_f32(ik[(size_t)row52(st,first+j) * D + i]); pk[i] = a / P; }
+@@ -953 +961,3 @@
+-    prof_bytes[P_ATTN_PROJ] += run_mm(j, 3);
++    // Only the single-layer MTP catch-up can pass a null output.
++    const int kv_only = !out && il == m->n_layer;
++    prof_bytes[P_ATTN_PROJ] += kv_only ? run_mm(j + 1, 2) : run_mm(j, 3);
+@@ -957 +967 @@
+-        for (int h = 0; h < H; h++) {
++        if (!kv_only) for (int h = 0; h < H; h++) {
+@@ -971,0 +982 @@
++    if (kv_only) return;
+@@ -973,0 +985 @@
++    double scan52=probe52.drafting ? now_sec() : 0;
+@@ -974,0 +987 @@
++    if(probe52.drafting) probe52.scan+=now_sec()-scan52;
+@@ -1344,0 +1358 @@
++    position52=st->n_past+N;
+@@ -1444,0 +1459,10 @@
++    // History materialization consumes no hidden output, prediction or probability.
++    // K and V are written before the attention reduction and are the only persistent result.
++    if (probe52.kv && !h_out && !want_logits && !pmax) {
++        layer_attn(m, ms, il, N, W.mixed, NULL);
++        ms->n_past = save;
++        double end = now_sec();
++        mtp_prof[1] += end - ta;
++        prof_t[P_MISC] += end - t0;
++        return -1;
++    }
+@@ -1503 +1527,9 @@
+-        memcpy(d->ik + (size_t)a * d->max_ctx * D, s->ik + (size_t)a * s->max_ctx * D, (size_t)s->n_past * D * 2);
++        uint16_t *dst = d->ik + (size_t)a * stride52(d) * D;
++        const uint16_t *src = s->ik + (size_t)a * stride52(s) * D;
++        if (!d->ik_ring && !s->ik_ring) memcpy(dst, src, (size_t)s->n_past * D * 2);
++        else {
++            // Complete blocks only use ikp. Never serialize stale history in a full snapshot.
++            if (!d->ik_ring) memset(dst, 0, nb * m->qsa * D * 2);
++            for (int j = (int)nb * m->qsa; j < s->n_past; j++)
++                memcpy(dst + row52(d,j) * D, src + row52(s,j) * D, D * 2);
++        }
+@@ -1509 +1541,2 @@
+-void state_copy_nokv(const Model *m, State *d, const State *s) {
++int state_copy_nokv(const Model *m, State *d, const State *s) {
++    if (!prompt52(s,s->n_past) || (size_t)s->n_past*sizeof(int)>d->bytes.tok_hist) return 0;
+@@ -1516,0 +1550 @@
++    return 1;
+diff --git a/nord/main.c b/nord/main.c
+index 0d20952..758a0c6 100644
+--- a/nord/main.c
++++ b/nord/main.c
+@@ -8 +8 @@
+-extern void dm_begin(void), p4_finish(void);
++extern void dm_begin(int), p4_finish(void);
+@@ -12,0 +13 @@
++#include "probe.h"
+@@ -112 +113,2 @@
+-    State *st = state_new(&m, ctx);
++    init52();
++    State *st = flag52("NFA_M52A_RING",1) ? state_live52(&m,ctx) : state_new(&m,ctx);
+@@ -282,0 +285 @@
++            begin52(st->ik_ring);
+@@ -300 +303 @@
+-                for (int k = 0; k < 2 && !nocache; k++) { Snap *x = sn[k]; if (x->len && x->len < n && (!x->nokv || x->len <= kv_clean) && !memcmp(in, x->tok, (size_t)x->len * 4) && img_same(x->img, x->nimg, nord_img, nord_nimg, x->len) && (!best || x->len > best->len)) best = x; }
++                for (int k = 0; k < 2 && !nocache; k++) { Snap *x = sn[k]; if (x->len && x->len < n && (!x->nokv || (x->len <= kv_clean && prompt52(x->st,x->len))) && !memcmp(in, x->tok, (size_t)x->len * 4) && img_same(x->img, x->nimg, nord_img, nord_nimg, x->len) && (!best || x->len > best->len)) best = x; }
+@@ -302 +305,2 @@
+-                if (best) { if (best->nokv) state_copy_nokv(&m, st, best->st); else { state_copy_prefix(&m, st, best->st, 0); kv_clean = 0; }
++                if (best && best->nokv && !state_copy_nokv(&m,st,best->st)) best=NULL;
++                if (best) { if (!best->nokv) { state_copy_prefix(&m, st, best->st, 0); kv_clean = 0; }
+@@ -331 +335 @@
+-                    if (x->nokv) { state_copy_nokv(&m, x->st, st); kv_clean = st->n_past; } else state_copy_prefix(&m, x->st, st, 0);
++                    if (x->nokv) { if (!prompt52(st,i) || !state_copy_nokv(&m,x->st,st)) { x->len=0; continue; } kv_clean = st->n_past; } else state_copy_prefix(&m, x->st, st, 0);
+@@ -353,2 +357,2 @@
+-            double tx = now_sec();
+-            if (ngot<max && tok!=stop) dm_begin();
++            double tx = now_sec(); probe52.post=1;
++            if (ngot<max && tok!=stop) dm_begin(n);
+@@ -369 +373 @@
+-                        if(pause) { if(!--pause) probe=1; }
++                        if(pause) { probe52.paused++; if(!--pause) probe=1; }
+@@ -378,0 +383 @@
++                double tv52=now_sec();
+@@ -403,0 +409 @@
++                probe52.verify+=now_sec()-tv52;
+@@ -406,0 +413 @@
++            end52(how,now_sec()-tg);
+diff --git a/nord/nord.h b/nord/nord.h
+index 625796a..483ffec 100644
+--- a/nord/nord.h
++++ b/nord/nord.h
+@@ -163,0 +164 @@
++    int ik_ring;    // 0 for original state/snapshot layout
+@@ -164,0 +166 @@
++State *state_live52(const Model *m, int max_ctx);
+@@ -185 +187,4 @@
+-void state_copy_nokv(const Model *m, State *d, const State *s);   // all but the KV rows
++static inline int prompt52(const State *s,int n) {
++    return s && n>0 && n%NORD_MAXV==0 && n%4==0 && n==s->n_past && !s->pending && !s->spec;
++}
++int state_copy_nokv(const Model *m, State *d, const State *s);   // all but the KV rows
+diff --git a/nord/p4_dispatch.h b/nord/p4_dispatch.h
+index 0f464ab..b55b956 100644
+--- a/nord/p4_dispatch.h
++++ b/nord/p4_dispatch.h
+@@ -21,0 +22,5 @@
++static int position52,limit52;
++static int ceiling52(int pos,int limit) {
++    int cap=pos<16384 ? DM_CAP : pos<=24576 ? 512 : 256;
++    return limit<cap ? limit : cap;
++}
+@@ -34,6 +39,7 @@
+-    if (mb < 3000)
+-        dm_resize(0);
+-    else if (mb < 3200)
+-        dm_resize(cap > 256 ? cap - 256 : 0);
+-    else if (mb >= 3550 && cap < DM_CAP)
+-        dm_resize(cap + 128);
++    int top=ceiling52(position52,limit52), target=cap;
++    if (mb<3000) target=0;
++    else if (mb<3200) target=cap>256 ? cap-256 : 0;
++    else if (mb>=3550 && cap<top) target=cap+128;
++    if (target>top) target=top;
++    if (target!=cap) dm_resize(target);
++    if (store.capacity>probe52.slots) probe52.slots=store.capacity;
+@@ -42 +48,9 @@
+-void dm_begin(void) {
++void dm_begin(int pos) {
++    position52=pos;
++    limit52=DM_CAP;
++    const char *v=getenv("NFA_P4_MAX_SLOTS");
++    if (v && *v) {
++        char *end;
++        long n=strtol(v,&end,10);
++        limit52=!*end && n>=0 && n<=DM_CAP ? (int)n : 0;
++    }
+diff --git a/nord/probe.h b/nord/probe.h
+new file mode 100644
+index 0000000..ea0e46e
+--- /dev/null
++++ b/nord/probe.h
+@@ -0,0 +1,15 @@
++#pragma once
++#include <stdlib.h>
++#include <string.h>
++typedef struct {
++    int kv,x,ring,post,drafting,rows[2],checked,failed,restored,retry,paused,slots;
++    double catchup[2],draft,scan,verify,retry_time;
++} Probe52;
++extern Probe52 probe52;
++static inline int flag52(const char *name,int fallback) {
++    const char *v=getenv(name);
++    return v ? !strcmp(v,"1") : fallback;
++}
++void init52(void);
++void begin52(int ring);
++void end52(const char *how,double decode);
+diff --git a/nord/snap.h b/nord/snap.h
+index ee3c467..ca70439 100644
+--- a/nord/snap.h
++++ b/nord/snap.h
+@@ -80,0 +81,2 @@
++    if (f && (!s || x->nokv || s->ik_ring || h->snap_len<1 ||
++              h->snap_len>s->max_ctx || (mt && h->snap_len>mt->max_ctx))) return 0;
+@@ -169 +171 @@
+-    if (x->nokv || x->nimg || len <= 0 || len > SNAPMAX || len > x->cap ||
++    if (!x->st || x->st->ik_ring || x->nokv || x->nimg || len <= 0 || len > SNAPMAX || len > x->cap ||

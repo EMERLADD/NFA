@@ -1,0 +1,1146 @@
+diff --git a/nord/draft.c b/nord/draft.c
+index b2dbc4f..d15b5c4 100644
+--- a/nord/draft.c
++++ b/nord/draft.c
+@@ -2,0 +3 @@
++#include <sys/mman.h>
+@@ -92,0 +94,28 @@
++void drafter_mtp_free(Drafter *d) {
++    if (!d) return;
++    MT *x = d->self;
++    state_free(x->ms); state_free(x->mse); state_free(x->ms0);
++    free(x->H); free(x->hz); free(x->hg); free(x->hb); free(x->h0);
++    free(x); free(d);
++}
++
++#include <sys/syscall.h>
++#include <unistd.h>
++static void ram_pin(void *base,size_t bytes) {
++#ifdef __NR_mlock2
++    if (!syscall(__NR_mlock2,base,bytes,1U)) return;
++#endif
++    mlock(base,bytes);
++}
++void drafter_mtp_lock_hot(Drafter *d) {
++    if (!d) return;
++    MT *x = d->self;
++    mlock(d, sizeof *d); mlock(x, sizeof *x);
++    state_lock_hot(x->ms);
++    size_t row = (size_t)x->HE * sizeof(float);
++    ram_pin(x->H, x->R * row);
++    mlock(x->hz, row);
++    ram_pin(x->hg, NORD_MAXT * row);
++    ram_pin(x->hb, NORD_MAXT * row);
++}
++
+@@ -116,0 +146,7 @@
++void *drafter_mtp_snap_new(Drafter *d, int max_ctx) {
++    MT *x = d->self;
++    State *s = mtp_state_new(x->m, max_ctx);
++    s->bytes.h_out = (size_t)x->HE * 4;
++    s->h_out = malloc(s->bytes.h_out);
++    return s;
++}
+@@ -118 +154 @@
+-    MT *x = d->self; State *s = snap ? snap : mtp_state_new(x->m, max_ctx);
++    MT *x = d->self; State *s = snap ? snap : drafter_mtp_snap_new(d, max_ctx);
+@@ -120 +156 @@
+-    if (!s->h_out) s->h_out = malloc((size_t)x->HE * 4);   // the target row the next catch-up pairs with: later requests may overwrite H
++    // the target row the next catch-up pairs with: later requests may overwrite H
+diff --git a/nord/draft.h b/nord/draft.h
+index 8f80aeb..157ca3a 100644
+--- a/nord/draft.h
++++ b/nord/draft.h
+@@ -24,0 +25,2 @@
++void drafter_mtp_free(Drafter *d);
++void drafter_mtp_lock_hot(Drafter *d);
+@@ -27,0 +30 @@
++void *drafter_mtp_snap_new(Drafter *d, int max_ctx);
+diff --git a/nord/forward.c b/nord/forward.c
+index 101f223..d475bf6 100644
+--- a/nord/forward.c
++++ b/nord/forward.c
+@@ -11,0 +12 @@
++#include <sys/resource.h>
+@@ -74,0 +76 @@
++#ifndef NORD_VSIG
+@@ -76,0 +79 @@
++#endif
+@@ -92,0 +96,16 @@
++#include <sys/syscall.h>
++#include <unistd.h>
++static void ram_pin(void *base,size_t bytes) {
++#ifdef __NR_mlock2
++    if (!syscall(__NR_mlock2,base,bytes,1U)) return;
++#endif
++    mlock(base,bytes);
++}
++static int lock_work;
++static void *work_alloc(size_t bytes) {
++    void *p = NULL;
++    if (posix_memalign(&p, 64, bytes)) { perror("work alloc"); exit(1); }
++    if (lock_work && p) ram_pin(p, bytes);
++    return p;
++}
++
+@@ -97,2 +116,2 @@
+-        s->b[i].K = K; s->b[i].q = aligned_alloc(64, K); s->b[i].d = malloc(K / 32 * 4); s->b[i].s = malloc(K / 32 * 4);
+-        s->b[i].f = aligned_alloc(64, K * 4);
++        s->b[i].K = K; s->b[i].q = work_alloc(K); s->b[i].d = work_alloc(K / 32 * 4); s->b[i].s = work_alloc(K / 32 * 4);
++        s->b[i].f = work_alloc(K * 4);
+@@ -171 +190 @@
+-#define A(n) aligned_alloc(64, ((size_t)(n) * 4 + 63) & ~(size_t)63)
++#define A(n) work_alloc((size_t)(n) * 4)
+@@ -179 +198 @@
+-    for (int i = 0; i < 8 * MAXT; i++) { ActBuf *b = &W.ffk[i]; b->K = 512; b->q = aligned_alloc(64, 512); b->d = malloc(512 / 32 * 4); b->s = malloc(512 / 32 * 4); b->f = aligned_alloc(64, 512 * 4); }
++    for (int i = 0; i < 8 * MAXT; i++) { ActBuf *b = &W.ffk[i]; b->K = 512; b->q = work_alloc(512); b->d = work_alloc(512 / 32 * 4); b->s = work_alloc(512 / 32 * 4); b->f = work_alloc(512 * 4); }
+@@ -183,0 +203,7 @@
++// Called before the first forward, while W is still unallocated.
++void work_lock_hot(const Model *m) {
++    lock_work = 1;
++    mlock(&W, sizeof W);
++    work_init(m);
++}
++
+@@ -184,0 +211,4 @@
++#define STATE_ALLOC(field, count) do { \
++    s->bytes.field = (size_t)(count) * sizeof *s->field; \
++    s->field = calloc(1, s->bytes.field); \
++} while (0)
+@@ -189 +219 @@
+-    s->lin_idx = calloc(m->n_layer, sizeof(int)); s->attn_idx = calloc(m->n_layer, sizeof(int));
++    STATE_ALLOC(lin_idx, m->n_layer); STATE_ALLOC(attn_idx, m->n_layer);
+@@ -192,4 +222,4 @@
+-    s->gdn_state = calloc((size_t)nl * m->ssm_dt_rank * S * S, 4);
+-    s->conv_state = calloc((size_t)nl * (m->ssm_d_conv - 1) * conv_dim, 4);
+-    s->ple_state = calloc((size_t)(m->ple_conv_k - 1) * m->ple_ngram * m->hc * m->n_embd, 4);
+-    s->tok_hist = calloc(max_ctx + MAXT, sizeof(int));
++    STATE_ALLOC(gdn_state, (size_t)nl * m->ssm_dt_rank * S * S);
++    STATE_ALLOC(conv_state, (size_t)nl * (m->ssm_d_conv - 1) * conv_dim);
++    STATE_ALLOC(ple_state, (size_t)(m->ple_conv_k - 1) * m->ple_ngram * m->hc * m->n_embd);
++    STATE_ALLOC(tok_hist, max_ctx + MAXT);
+@@ -197 +227 @@
+-    s->kc = calloc(kvn, 2); s->vc = calloc(kvn, 2);
++    STATE_ALLOC(kc, kvn); STATE_ALLOC(vc, kvn);
+@@ -199,2 +229,2 @@
+-        s->ik = calloc((size_t)na * max_ctx * m->idx_dim, 2);
+-        s->ikp = calloc((size_t)na * (max_ctx / m->qsa + 1) * m->idx_dim, 2);
++        STATE_ALLOC(ik, (size_t)na * max_ctx * m->idx_dim);
++        STATE_ALLOC(ikp, (size_t)na * (max_ctx / m->qsa + 1) * m->idx_dim);
+@@ -203,3 +233,3 @@
+-    s->gdn_buf = calloc((size_t)2 * nl * NORD_MAXV * (conv_dim + 2 * m->ssm_dt_rank), 4);   // spec passes only (N <= NORD_MAXV)
+-    s->conv_save = calloc((size_t)nl * (m->ssm_d_conv - 1) * conv_dim, 4);
+-    s->conv_in = calloc((size_t)nl * NORD_MAXV * conv_dim, 4);
++    STATE_ALLOC(gdn_buf, (size_t)2 * nl * NORD_MAXV * (conv_dim + 2 * m->ssm_dt_rank));   // spec passes only (N <= NORD_MAXV)
++    STATE_ALLOC(conv_save, (size_t)nl * (m->ssm_d_conv - 1) * conv_dim);
++    STATE_ALLOC(conv_in, (size_t)nl * NORD_MAXV * conv_dim);
+@@ -207,2 +237,2 @@
+-    s->ple_save = calloc((size_t)hist * HE, 4); s->ple_norm = calloc((size_t)MAXT * HE, 4);
+-    s->h_out = calloc((size_t)MAXT * HE, 4);
++    STATE_ALLOC(ple_save, (size_t)hist * HE); STATE_ALLOC(ple_norm, (size_t)MAXT * HE);
++    STATE_ALLOC(h_out, (size_t)MAXT * HE);
+@@ -212,2 +242 @@
+-    int nl = 0, na = 0;
+-    for (int i = 0; i < m->n_layer; i++) { if (m->L[i].recurrent) nl++; else na++; }
++    int nl = s->n_lin;
+@@ -245,0 +275,90 @@
++static int no_hcopt, nord_hc_scalar;
++static void hc_options(void) {
++    const char *off = getenv("NORD_VSIG_OFF");
++    nord_hc_scalar = off && strcmp(off, "0") != 0;
++    off = getenv("NORD_HCOPT_OFF");
++    no_hcopt = off && strcmp(off, "0") != 0;
++}
++
++#if defined(__aarch64__)
++static inline float32x4x4_t hc_add16(float *r, const float *blk, float w) {
++    float32x4x4_t a = vld1q_f32_x4(r), b = vld1q_f32_x4(blk);
++    for (int j = 0; j < 4; j++) a.val[j] = vfmaq_n_f32(a.val[j], b.val[j], w);
++    vst1q_f32_x4(r, a);
++    return a;
++}
++
++// Process four vectors together, but preserve rms_scale's float products and
++// ordered double additions. Independent float sums can change quantization.
++static inline float hc_scale(const float *x, const float *blk, float *res, float w, int E, float eps) {
++    double sum = 0;
++    for (int i = 0; i < E; i += 16) {
++        float32x4x4_t a = blk ? hc_add16(res + i, blk + i, w) : vld1q_f32_x4(x + i);
++        for (int j = 0; j < 4; j++) {
++            float32x4_t sq = vmulq_f32(a.val[j], a.val[j]);
++            sum += sq[0]; sum += sq[1]; sum += sq[2]; sum += sq[3];
++        }
++    }
++    return 1.0f / sqrtf((float)(sum / E) + eps);
++}
++
++// Q8K uses the sign of the first absolute maximum, including ties.
++static inline float hc_signed_max(const float *o, float amax) {
++    for (int i = 0; i < 256; i += 4) {
++        uint32x4_t eq = vceqq_f32(vabsq_f32(vld1q_f32(o + i)), vdupq_n_f32(amax));
++        if (vmaxvq_u32(eq))
++            for (int j = 0; j < 4; j++) if (eq[j]) return o[i + j];
++    }
++    return 0;
++}
++
++// Mirror act_quant while the normalized block is hot. lrintf rounds to
++// nearest even under the engine's default rounding mode.
++static inline void hc_norm_blocks(const float *x, const float *nw, float *o, float sc,
++                                  int E, int type, int bs, ActBuf *buf, int offset) {
++    if (type == ACT_F32) {
++        for (int i = 0; i < E; i += 4)
++            vst1q_f32(o + i, vmulq_f32(vmulq_n_f32(vld1q_f32(x + i), sc), vld1q_f32(nw + i)));
++        return;
++    }
++    for (int i = 0; i < E; i += bs) {
++        float32x4_t mx = vdupq_n_f32(0);
++        for (int j = i; j < i + bs; j += 4) {
++            float32x4_t v = vmulq_f32(vmulq_n_f32(vld1q_f32(x + j), sc), vld1q_f32(nw + j));
++            vst1q_f32(o + j, v);
++            mx = vmaxq_f32(mx, vabsq_f32(v));
++        }
++
++        int k = (offset + i) / bs;
++        int8_t *q = buf->q + offset + i;
++        float amax = vmaxvq_f32(mx), d, id;
++        if (type == ACT_Q8K) {
++            if (!amax) { buf->d[k] = 0; memset(q, 0, bs); continue; }
++            id = -127.f / hc_signed_max(o + i, amax);
++            d = 1.f / id;
++        } else {
++            d = amax / 127.f;
++            id = d ? 1.f / d : 0.f;
++        }
++        int32x4_t sum = vdupq_n_s32(0);
++        for (int j = 0; j < bs; j += 16) {
++            int16x4_t half[4];
++            for (int l = 0; l < 4; l++) {
++                int32x4_t v = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(o + i + j + 4*l), id));
++                if (type == ACT_Q8K) v = vminq_s32(v, vdupq_n_s32(127));
++                else sum = vaddq_s32(sum, v);
++                half[l] = vmovn_s32(v);
++            }
++            int8x8_t lo = vmovn_s16(vcombine_s16(half[0], half[1]));
++            int8x8_t hi = vmovn_s16(vcombine_s16(half[2], half[3]));
++            vst1q_s8(q + j, vcombine_s8(lo, hi));
++        }
++        buf->d[k] = type == ACT_Q8 ? (float)(__fp16)d : d;
++        if (type != ACT_Q8K) {
++            float s = d * vaddvq_s32(sum);
++            buf->s[k] = type == ACT_Q8 ? (float)(__fp16)s : s;
++        }
++    }
++}
++#endif
++
+@@ -250,4 +369,9 @@
+-    if (c->cblk) {   // the previous block's hc_combine for this (token, stream), fused here: same expression as hc_combine
+-        float w = 2.0f * sigm(c->cinj[n * c->m->hc + ch]);
+-        float *r = c->cres + (size_t)n * HE + ch * E; const float *b = c->cblk + (size_t)n * E;
+-        for (int i = 0; i < E; i++) r[i] += b[i] * w;
++    const float *blk = c->cblk ? c->cblk + (size_t)n * E : NULL;
++    float *r = blk ? c->cres + (size_t)n * HE + ch * E : NULL;
++    float w = blk ? 2.0f * sigm(c->cinj[u]) : 0.f;
++    int bs = c->qtype == ACT_Q8K ? 256 : c->qtype == ACT_Q8B64 ? 64 : 32;
++#if defined(__aarch64__)
++    if (!no_hcopt && E % bs == 0 && (!blk || r == x)) {
++        float sc = hc_scale(x, blk, r, w, E, c->m->eps);
++        hc_norm_blocks(x, c->normw + ch * E, o, sc, E, c->qtype, bs, &W.a_big.b[n], ch * E);
++        return;
+@@ -254,0 +379,2 @@
++#endif
++    if (blk) for (int i = 0; i < E; i++) r[i] += blk[i] * w;
+@@ -258 +384 @@
+-        ActBuf *b = &W.a_big.b[n]; int bs = c->qtype == ACT_Q8K ? 256 : c->qtype == ACT_Q8B64 ? 64 : 32;
++        ActBuf *b = &W.a_big.b[n];
+@@ -264 +390 @@
+-static int HC_CH = 64, nord_hc_scalar;   // NORD_HCCH: columns per hc_post unit (more units = less tail from the slow cores)
++static int HC_CH = 64;   // NORD_HCCH: columns per hc_post unit (more units = less tail from the slow cores)
+@@ -293 +419 @@
+-    { static int init; if (!init) { init = 1; if (getenv("NORD_HCCH")) HC_CH = atoi(getenv("NORD_HCCH")); nord_hc_scalar = getenv("NORD_VSIG_OFF") != NULL; } }
++    { static int init; if (!init) { init = 1; if (getenv("NORD_HCCH")) HC_CH = atoi(getenv("NORD_HCCH")); hc_options(); } }
+@@ -324 +450,5 @@
+-            for (int i = 0; i < E; i++) r[i] += b[i] * w;
++            int i = 0;
++#if defined(__aarch64__)
++            if (!no_hcopt) for (; i + 16 <= E; i += 16) hc_add16(r + i, b + i, w);
++#endif
++            for (; i < E; i++) r[i] += b[i] * w;
+@@ -851,0 +982,144 @@
++typedef struct { const float *x; int n, parts; int *best; } MaxCtx;
++
++static void max_unit(void *ctx, int u, int tid) {
++    (void)tid;
++    MaxCtx *c = ctx;
++    int part = u % c->parts;
++    const float *x = c->x + (size_t)(u / c->parts) * c->n;
++    int i = (int64_t)c->n * part / c->parts;
++    int end = (int64_t)c->n * (part + 1) / c->parts;
++    // Seed every partition with index zero, including when x[0] is NaN.
++    int b = 0;
++#if defined(__aarch64__)
++    float32x4_t mx = vdupq_n_f32(x[0]);
++    uint32x4_t ix = vdupq_n_u32(0), pos = {i, i+1, i+2, i+3};
++    for (; i + 4 <= end; i += 4) {
++        float32x4_t v = vld1q_f32(x + i);
++        uint32x4_t take = vcgtq_f32(v, mx);
++        mx = vbslq_f32(take, v, mx);
++        ix = vbslq_u32(take, pos, ix);
++        pos = vaddq_u32(pos, vdupq_n_u32(4));
++    }
++    for (int j = 0; j < 4; j++) {
++        int k = ix[j];
++        if (x[k] > x[b] || (x[k] == x[b] && k < b)) b = k;
++    }
++#endif
++    for (; i < end; i++) if (x[i] > x[b]) b = i;
++    c->best[u] = b;
++}
++
++void nord_argmax_rows(const float *x, int n, int nrows, int *out) {
++    if (nrows <= 0) return;
++    int parts = 1 + (n > 0 ? (n - 1) / 8192 : 0);
++    if (parts > 64) parts = 64;
++    int best[nrows * parts];
++    MaxCtx c = {x, n, parts, best};
++    pool_run(max_unit, &c, nrows * parts);
++    for (int r = 0; r < nrows; r++, x += n) {
++        int b = 0;
++        for (int j = 0; j < parts; j++) {
++            int k = best[r * parts + j];
++            if (x[k] > x[b]) b = k;
++        }
++        out[r] = b;
++    }
++}
++
++int nord_argmax(const float *x, int n) {
++    int b;
++    nord_argmax_rows(x, n, 1, &b);
++    return b;
++}
++
++// The host collects exactly the original NVQ spans. pool_run joins before use.
++typedef struct { void *addr; size_t bytes; } NfaRead;
++// NVQ2 spans use 4096-byte alignment. On failure fall back to the M4.3 FIFO.
++
++#include <stdint.h>
++#include <sys/mman.h>
++#include <unistd.h>
++static inline int nfa44_resident(uintptr_t start, uintptr_t end, int recent) {
++    unsigned char state[256];
++    if (end <= start || end - start > sizeof state * 4096u) return recent;
++    const size_t bytes = end - start;
++    if (mincore((void *)start, bytes, state)) return recent;
++    const size_t pages = (bytes + 4095u) / 4096u;
++    for (size_t j = 0; j < pages; ++j)
++        if (!(state[j] & 1)) return 0;
++    return 1;
++}
++
++int nfa_decode;
++int nfa_parallel = 1;
++static NfaRead nfa_reads[8 * NORD_MAXT * 3];
++static void nfa_read(void *opaque, int i, int tid) {
++    (void)tid;
++    const NfaRead *r = (const NfaRead *)opaque + i;
++    madvise(r->addr, r->bytes, MADV_WILLNEED);
++}
++static NordWarm warm = { .cap = -1 };
++
++void nord_warm_init(NordWarm *w) {
++    const char *v = getenv("NORD_WARM_CAP");
++    long cap = v ? strtol(v, NULL, 10) : 2048;
++    long limit = sizeof w->ring / sizeof w->ring[0];
++    memset(w, 0, sizeof *w);
++    w->cap = cap < 0 ? 0 : cap > limit ? limit : cap;
++}
++
++void nord_warm_sample(NordWarm *w, long faults) {
++    if (faults - w->faults > 24) {
++        memset(w->bits, 0, sizeof w->bits);
++        w->count = w->next = 0;
++    }
++    w->faults = faults;
++}
++
++// Only the dispatching thread touches this FIFO. Hits do not refresh age.
++int nord_warm_touch(NordWarm *w, int layer, int expert) {
++    if (w->cap <= 0 || (unsigned)layer >= 64 || (unsigned)expert >= 1024) return 0;
++    unsigned id = layer * 1024 + expert;
++    uint64_t mask = UINT64_C(1) << (id % 64);
++    if (w->bits[id / 64] & mask) return 1;
++    if (w->count == w->cap) {
++        unsigned old = w->ring[w->next];
++        w->bits[old / 64] &= ~(UINT64_C(1) << (old % 64));
++    } else w->count++;
++    w->bits[id / 64] |= mask;
++    w->ring[w->next] = id;
++    if (++w->next == w->cap) w->next = 0;
++    return 0;
++}
++
++typedef struct { const NordMix *rows; float *out; int width, chunks; } MixCtx;
++enum { MIX_CHUNK = 256 };
++static void mix_unit(void *ctx, int u, int tid) {
++    (void)tid;
++    MixCtx *c = ctx;
++    int t = u / c->chunks, i = (u % c->chunks) * MIX_CHUNK;
++    int end = i + MIX_CHUNK;
++    if (end > c->width) end = c->width;
++    const NordMix *r = c->rows + t;
++    float *out = c->out + (size_t)t * c->width;
++#if defined(__aarch64__)
++    for (; i + 4 <= end; i += 4) {
++        float32x4_t acc = r->routed ? vld1q_f32(r->src[0] + i) * r->weight[0] : vdupq_n_f32(0);
++        for (int k = !!r->routed; k <= r->routed; k++)
++            acc += vld1q_f32(r->src[k] + i) * r->weight[k];
++        vst1q_f32(out + i, acc);
++    }
++#endif
++    for (; i < end; i++) {
++        float acc = r->routed ? r->src[0][i] * r->weight[0] : 0;
++        for (int k = !!r->routed; k <= r->routed; k++) acc += r->src[k][i] * r->weight[k];
++        out[i] = acc;
++    }
++}
++
++void nord_mix_rows(const NordMix *rows, int n, int width, float *out) {
++    MixCtx c = {rows, out, width, (width + MIX_CHUNK - 1) / MIX_CHUNK};
++    if (n * width >= 2048) pool_run(mix_unit, &c, n * c.chunks);
++    else for (int u = 0; u < n * c.chunks; u++) mix_unit(&c, u, 0);
++}
++
+@@ -901,0 +1176 @@
++    bool shared_first;
+@@ -904 +1179,2 @@
+-        if (cl && L->nvq_exps && U > 1) {
++        shared_first = cl && L->nvq_exps;
++        if (shared_first && U > 1) {
+@@ -912,0 +1189 @@
++    int nfa_count = 0;
+@@ -915,0 +1193 @@
++            int seen = -1;
+@@ -916,0 +1195,3 @@
++                nord_cold_hits++;
++                if (seen < 0) seen = nord_warm_touch(&warm, il, ue[u]);
++                if (!nfa_decode && seen) continue;
+@@ -918 +1199,13 @@
+-                madvise((void *)a0, a1 - a0, MADV_WILLNEED); nord_cold_hits++;
++                if (!k && a1 == (uintptr_t)ms[1]->data &&
++                    a1 + nvq_blob_bytes(ms[1]) == (uintptr_t)ms[2]->data &&
++                    !nord_ptr_in_arena(ms[1]->data) && !nord_ptr_in_arena(ms[2]->data)) {
++                    a1 = (uintptr_t)ms[2]->data + nvq_blob_bytes(ms[2]);
++                    nord_cold_hits += 2;
++                    k = 2;
++                }
++                if (nfa_decode && nfa44_resident(a0, a1, seen)) continue;
++                if (!nfa_decode && !nfa_parallel) {
++                    madvise((void *)a0, a1 - a0, MADV_WILLNEED);
++                    continue;
++                }
++                nfa_reads[nfa_count++] = (NfaRead){(void *)a0, a1 - a0};
+@@ -920,0 +1214,2 @@
++    if (nfa_decode && nfa_count == 1) nfa_read(nfa_reads, 0, 0);
++    else pool_run(nfa_read, nfa_reads, nfa_count);
+@@ -925 +1220 @@
+-    static MMJ jg[2 * 8 * MAXT + 2]; int nj = 0;
++    static MMJ jg[2 * 8 * MAXT + 2]; int nj = shared_first ? 2 : 0;
+@@ -932,2 +1227,2 @@
+-    jg[nj++] = (MMJ){ &L->sh_gate, &aq, W.sh_g, FS, 1.0f };
+-    jg[nj++] = (MMJ){ &L->sh_up, &aq, W.sh_u, FS, 1.0f };
++    jg[shared_first ? 0 : nj++] = (MMJ){ &L->sh_gate, &aq, W.sh_g, FS, 1.0f };
++    jg[shared_first ? 1 : nj++] = (MMJ){ &L->sh_up, &aq, W.sh_u, FS, 1.0f };
+@@ -937 +1232 @@
+-    static Act ah[8 * MAXT]; nj = 0;
++    static Act ah[8 * MAXT]; nj = shared_first ? 1 : 0;
+@@ -946 +1241 @@
+-    jg[nj++] = (MMJ){ &L->sh_down, &ash, W.sh_o, E, 1.0f };
++    jg[shared_first ? 0 : nj++] = (MMJ){ &L->sh_down, &ash, W.sh_o, E, 1.0f };
+@@ -947,0 +1243 @@
++    NordMix rows[MAXT];
+@@ -949 +1245,2 @@
+-        float *o = out + (size_t)t * E;
++        NordMix *r = &rows[t];
++        int j = 0;
+@@ -952,3 +1249,2 @@
+-            const float *eo = W.e_o + ((size_t)uo[slot_u[t][k]] + slot_i[t][k]) * E; float w = wsel[t][k];
+-            if (k == 0) for (int i = 0; i < E; i++) o[i] = eo[i] * w;
+-            else for (int i = 0; i < E; i++) o[i] += eo[i] * w;
++            r->src[j] = W.e_o + ((size_t)uo[slot_u[t][k]] + slot_i[t][k]) * E;
++            r->weight[j++] = wsel[t][k];
+@@ -956,2 +1252,3 @@
+-        const float *so = W.sh_o + (size_t)t * E;
+-        for (int i = 0; i < E; i++) o[i] += so[i] * shg[t];
++        r->routed = j;
++        r->src[j] = W.sh_o + (size_t)t * E;
++        r->weight[j] = shg[t];
+@@ -958,0 +1256 @@
++    nord_mix_rows(rows, N, E, out);
+@@ -1035,0 +1334,3 @@
++    if (warm.cap < 0) nord_warm_init(&warm);
++    struct rusage ru;
++    if (warm.cap && !getrusage(RUSAGE_SELF, &ru)) nord_warm_sample(&warm, ru.ru_majflt);
+@@ -1092 +1393 @@
+-    s->attn_idx = calloc(m->n_layer + 1, sizeof(int)); s->lin_idx = calloc(m->n_layer + 1, sizeof(int));
++    STATE_ALLOC(attn_idx, m->n_layer + 1); STATE_ALLOC(lin_idx, m->n_layer + 1);
+@@ -1094 +1395 @@
+-    s->kc = calloc(kvn, 2); s->vc = calloc(kvn, 2);
++    STATE_ALLOC(kc, kvn); STATE_ALLOC(vc, kvn);
+@@ -1096,0 +1398 @@
++#undef STATE_ALLOC
+@@ -1101 +1403 @@
+-    if (!mtp_logits) mtp_logits = malloc((size_t)m->n_draft * 4);
++    if (!mtp_logits) mtp_logits = work_alloc((size_t)m->n_draft * 4);
+@@ -1110 +1412 @@
+-        static float *buf; if (!buf) buf = aligned_alloc(64, (size_t)MAXT * 2 * E * 4);
++        static float *buf; if (!buf) buf = work_alloc((size_t)MAXT * 2 * E * 4);
+diff --git a/nord/kernels.c b/nord/kernels.c
+index baf33a5..868a345 100644
+--- a/nord/kernels.c
++++ b/nord/kernels.c
+@@ -516,0 +517 @@
++#if !defined(__aarch64__)
+@@ -551,0 +553 @@
++#endif
+@@ -677,0 +680 @@
++#if !defined(__aarch64__)
+@@ -702 +705 @@
+-#if defined(__aarch64__)
++#else
+diff --git a/nord/main.c b/nord/main.c
+index 56e4099..9801565 100644
+--- a/nord/main.c
++++ b/nord/main.c
+@@ -6,0 +7 @@
++#include <unistd.h>
+@@ -19 +19,0 @@
+-static int argmax(const float *x, int n) { int b = 0; for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i; return b; }
+@@ -40,10 +40 @@
+-// do images a, b agree on every image that starts before position lim (same start, grid and picture)?
+-static int img_same(const NordImg *a, int na, const NordImg *b, int nb, int lim) {
+-    int i = 0, j = 0;
+-    for (;;) {
+-        int ea = i < na && a[i].start < lim, eb = j < nb && b[j].start < lim;
+-        if (!ea || !eb) return ea == eb;
+-        if (a[i].start != b[j].start || a[i].key != b[j].key || a[i].nx != b[j].nx || a[i].ny != b[j].ny) return 0;
+-        i++; j++;
+-    }
+-}
++#include "snap.h"
+@@ -53 +44 @@
+-    int serve = 0, spec = 0, check = 0, stop = -1, maxng = 4, ngmin = 1, mtpk = 0; float pth = 0, pskip = 0; int skipped = 0; const char *sweep = NULL; const char *mtpf = NULL, *vocf = NULL;
++    int serve = 0, spec = 0, check = 0, stop = -1, maxng = 4, ngmin = 1, mtpk = 0; float pth = 0, pskip = 0; const char *sweep = NULL; const char *mtpf = NULL, *vocf = NULL;
+@@ -85,0 +77 @@
++    (void)check; (void)mtpk;  // legacy CLI options, sweep settings control verification
+@@ -121,0 +114,7 @@
++    const char *lock_mode = getenv("NORD_MLOCK");
++    const int hot = lock_mode && !strcmp(lock_mode, "hot");
++    const int lock_arena = hot || (lock_mode && !strcmp(lock_mode, "arena"));
++    if (lock_arena) {
++        size_t lk = nord_lock_anon();
++        if (lk) fprintf(stderr, "mlocked %.2f GB arena\n", lk / 1e9);
++    }
+@@ -124,0 +124,6 @@
++    if (hot) {
++        state_lock_hot(st);
++        mlock(logits, (size_t)V * sizeof(float) * NORD_MAXV);
++        work_lock_hot(&m);
++    }
++
+@@ -138 +143 @@
+-        const int nv = 2 * ((nvb + 1) / 2) + 4, first = nctx / 2, nsc = nctx - 1 - first, VV = V < nvb ? V : nvb;
++        const int nv = 2 * ((nvb + 1) / 2) + 4, first = nctx / 2, VV = V < nvb ? V : nvb;
+@@ -178 +183 @@
+-            int a = argmax(logits, V), b = argmax(rl, rv);
++            int a = nord_argmax(logits, V), b = nord_argmax(rl, rv);
+@@ -196 +201 @@
+-        if (pfile) { FILE *pf = fopen(pfile, "r"); for (int i = 0; pf && i < 48 && fscanf(pf, "%d", &toks[i]) == 1; i++); if (pf) fclose(pf); }
++        if (pfile) { FILE *pf = fopen(pfile, "r"); for (int i = 0; pf && i < 48 && fscanf(pf, "%d", &toks[i]) == 1; i++) {} if (pf) fclose(pf); }
+@@ -235,0 +241 @@
++        if (hot) drafter_mtp_lock_hot(dm);
+@@ -239,2 +245,5 @@
+-        enum { SNAPMAX = 2048 };
+-        typedef struct { State *st; void *mt; int *tok; int len, cap, nokv; NordImg img[NORD_MAXIMG]; int nimg; } Snap;   // img: images inside tok[0..len)
++        const char *snap_dir = nocache ? NULL : getenv("NORD_SNAP_DIR");
++        if (snap_dir && !*snap_dir) snap_dir = NULL;
++        const char *slots = getenv("NORD_SNAP_SLOTS");
++        int snap_slots = slots ? atoi(slots) : 3;
++        if (snap_slots < 1) snap_slots = 3;
+@@ -260,0 +270 @@
++            pool_repin();
+@@ -275,0 +286,3 @@
++            extern int nfa_parallel, nfa_decode;
++            nfa_decode = 0;
++            nfa_parallel = !keep;
+@@ -280,0 +294 @@
++                if (snap_dir) best = snap_match(snap_dir, &m, dm, &ss, best, in, n);
+@@ -282 +296,2 @@
+-                            if (dm) drafter_mtp_restore(dm, best->mt); keep = best->len; how = best == &ps ? "prompt" : "system"; }
++                            if (dm) drafter_mtp_restore(dm, best->mt); keep = best->len; how = best == &ps ? "prompt" : "system";
++                            if (snap_dir && best == &ss) snap_free(&ss); }
+@@ -299,10 +314,10 @@
+-                    if (!x->st) { x->nokv = x == &ps; x->st = state_new(&m, x->nokv ? 1 : x->cap); x->tok = malloc((size_t)x->cap * 4);
+-                                  if (x->nokv) { free(x->st->tok_hist); x->st->tok_hist = calloc((size_t)x->cap + NORD_MAXT, sizeof(int)); }
+-                                  free(x->st->gdn_buf); free(x->st->conv_save); free(x->st->conv_in); free(x->st->ple_save); free(x->st->ple_norm); free(x->st->h_out);
+-                                  x->st->gdn_buf = x->st->conv_save = x->st->conv_in = x->st->ple_save = x->st->ple_norm = x->st->h_out = NULL;   // spec scratch: unused by a snapshot
+-                                  if (x == &ps) { int na = 0, nl = 0; for (int l = 0; l < m.n_layer; l++) { if (m.L[l].recurrent) nl++; else na++; }
+-                                      const int S = m.ssm_d_state, cd = 2 * m.ssm_n_group * S + m.ssm_dt_rank * S;
+-                                      fprintf(stderr, "prompt cache: %.1f MB fixed per snapshot (GDN %.1f, conv %.1f, PLE %.1f); its target KV (%.1f KB/token) is the live state's, + %.1f KB/token MTP (pages touched only)\n",
+-                                          ((double)nl * m.ssm_dt_rank * S * S * 4 + (double)nl * (m.ssm_d_conv - 1) * cd * 4 + (double)(m.ple_conv_k - 1) * m.ple_ngram * m.hc * m.n_embd * 4) / 1e6,
+-                                          (double)nl * m.ssm_dt_rank * S * S * 4 / 1e6, (double)nl * (m.ssm_d_conv - 1) * cd * 4 / 1e6, (double)(m.ple_conv_k - 1) * m.ple_ngram * m.hc * m.n_embd * 4 / 1e6,
+-                                          (double)na * m.n_head_kv * m.head_dim * 4 / 1e3, (double)m.n_head_kv * m.head_dim * 4 / 1e3); } }
++                    if (!x->st) {
++                        snap_alloc(&m, x, x == &ps);
++                        if (x == &ps) { int na = 0, nl = 0; for (int l = 0; l < m.n_layer; l++) { if (m.L[l].recurrent) nl++; else na++; }
++                            const int S = m.ssm_d_state, cd = 2 * m.ssm_n_group * S + m.ssm_dt_rank * S;
++                            fprintf(stderr, "prompt cache: %.1f MB fixed per snapshot (GDN %.1f, conv %.1f, PLE %.1f); its target KV (%.1f KB/token) is the live state's, + %.1f KB/token MTP (pages touched only)\n",
++                                ((double)nl * m.ssm_dt_rank * S * S * 4 + (double)nl * (m.ssm_d_conv - 1) * cd * 4 + (double)(m.ple_conv_k - 1) * m.ple_ngram * m.hc * m.n_embd * 4) / 1e6,
++                                (double)nl * m.ssm_dt_rank * S * S * 4 / 1e6, (double)nl * (m.ssm_d_conv - 1) * cd * 4 / 1e6, (double)(m.ple_conv_k - 1) * m.ple_ngram * m.hc * m.n_embd * 4 / 1e6,
++                                (double)na * m.n_head_kv * m.head_dim * 4 / 1e3, (double)m.n_head_kv * m.head_dim * 4 / 1e3);
++                        }
++                    }
+@@ -312,0 +328,2 @@
++                    if (x == &ss && snap_dir && !x->nimg && x->len > 0 &&
++                        snap_save(snap_dir, snap_slots, &m, dm, x)) snap_free(&ss);
+@@ -326 +343 @@
+-            int tok = argmax(logits, V), ngot = 1, passes = 0, drafted = 0, accepted = 0;
++            int tok = nord_argmax(logits, V), ngot = 1, passes = 0, drafted = 0, accepted = 0;
+@@ -327,0 +345 @@
++            nfa_decode = sysconf(_SC_PAGESIZE) == 4096;
+@@ -344,0 +363,2 @@
++                int winners[NORD_MAXV];
++                nord_argmax_rows(logits, V, nd + 1, winners);
+@@ -346 +366 @@
+-                    int p = argmax(logits + (size_t)i * V, V); a = i + 1;
++                    int p = winners[i]; a = i + 1;
+@@ -363,0 +384 @@
++        pool_repin();
+@@ -377 +398,2 @@
+-        for (char *tk = strtok(cfgs, ","); tk && nc < 32; tk = strtok(NULL, ",")) { CK[nc] = 0; CM[nc] = 0; CN[nc] = ngmin; CP[nc] = pskip; CT[nc] = pth; sscanf(tk, "%d:%d:%d:%f:%f", &CK[nc], &CM[nc], &CN[nc], &CP[nc], &CT[nc]); if (CK[nc] > NORD_MAXV - 1) CK[nc] = NORD_MAXV - 1; if (CM[nc] > NORD_MAXV - 1) CM[nc] = NORD_MAXV - 1; nc++; }
++        char *save;
++        for (char *tk = strtok_r(cfgs, ",", &save); tk && nc < 32; tk = strtok_r(NULL, ",", &save)) { CK[nc] = 0; CM[nc] = 0; CN[nc] = ngmin; CP[nc] = pskip; CT[nc] = pth; sscanf(tk, "%d:%d:%d:%f:%f", &CK[nc], &CM[nc], &CN[nc], &CP[nc], &CT[nc]); if (CK[nc] > NORD_MAXV - 1) CK[nc] = NORD_MAXV - 1; if (CM[nc] > NORD_MAXV - 1) CM[nc] = NORD_MAXV - 1; nc++; }
+@@ -378,0 +401 @@
++        if (hot) drafter_mtp_lock_hot(dm);
+@@ -391 +414 @@
+-            double k = 1e3 / np, vs = 0; for (int i = 0; i < P_COUNT; i++) vs += prof_t[i] - pf0[i];
++            double k = 1e3 / np;
+@@ -398,2 +421,2 @@
+-        { size_t lk = nord_lock_anon(); if (lk) fprintf(stderr, "mlocked %.2f GB anonymous\n", lk / 1e9); }
+-        int tok0 = argmax(logits, V);
++        if (!lock_arena) { size_t lk = nord_lock_anon(); if (lk) fprintf(stderr, "mlocked %.2f GB anonymous\n", lk / 1e9); }
++        int tok0 = nord_argmax(logits, V);
+@@ -404,0 +428 @@
++            pool_repin();
+@@ -429,0 +454,2 @@
++                int winners[NORD_MAXV];
++                nord_argmax_rows(logits, V, nd + 1, winners);
+@@ -431 +457 @@
+-                    int p = argmax(logits + (size_t)i * V, V); a = i + 1;
++                    int p = winners[i]; a = i + 1;
+@@ -471,0 +498 @@
++            free(dn->self); free(dn);
+@@ -472,0 +500,2 @@
++        state_free(st0);
++        drafter_mtp_free(dm);
+@@ -476,0 +506 @@
++        pool_repin();
+@@ -485 +515 @@
+-        int tok = argmax(logits, V);
++        int tok = nord_argmax(logits, V);
+@@ -491 +521 @@
+-            tok = argmax(logits, V); out[no++] = tok;
++            tok = nord_argmax(logits, V); out[no++] = tok;
+diff --git a/nord/model.c b/nord/model.c
+index 673b87d..07e8ad0 100644
+--- a/nord/model.c
++++ b/nord/model.c
+@@ -8,0 +9,2 @@
++#include <unistd.h>
++#include <sys/syscall.h>
+@@ -21,0 +24,9 @@
++// Avoid anonymous reclaim of incompressible model data during cold load.
++static void lock_on_write(void *p, size_t n) {
++#ifdef __NR_mlock2
++    const char *mode = getenv("NORD_MLOCK");
++    if (mode && (!strcmp(mode,"hot") || !strcmp(mode,"arena")) && !getenv("NORD_LATELOCK"))
++        syscall(__NR_mlock2, p, n, 1U); // MLOCK_ONFAULT, normal final mlock remains a fallback
++#endif
++}
++
+@@ -33,0 +45 @@
++        lock_on_write(norm_base, rest);
+@@ -40,0 +53,26 @@
++// Model-lifetime side weights. Only the used prefix of each slab is locked.
++typedef struct Slab {
++    struct Slab *next;
++    uint8_t *base;
++    size_t used, size;
++} Slab;
++static Slab *side;
++
++void *nord_side_alloc(size_t bytes) {
++    size_t n = (bytes + 63) & ~(size_t)63;
++    if (!side || n > side->size - side->used) {
++        Slab *s = calloc(1, sizeof *s);
++        if (!s) { perror("side slab"); exit(1); }
++        s->size = n > (64u << 20) ? n : (64u << 20);
++        s->base = mmap(NULL, s->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        if (s->base == MAP_FAILED) { perror("side mmap"); exit(1); }
++        madvise(s->base, s->size, MADV_HUGEPAGE);
++        lock_on_write(s->base, s->size);
++        s->next = side;
++        side = s;
++    }
++    void *p = side->base + side->used;
++    side->used += n;
++    return p;
++}
++
+@@ -43 +80,0 @@
+-#include <sys/mman.h>
+@@ -45 +82,12 @@
+-    if (!getenv("NORD_MLOCK")) return 0;
++    const char *v = getenv("NORD_MLOCK");
++    if (!v) return 0;
++    if (!strcmp(v, "arena") || !strcmp(v, "hot")) {
++        long page = sysconf(_SC_PAGESIZE);
++        if (page <= 0) return 0;
++        size_t len = (norm_used + page - 1) / page * page;
++        if (len > norm_size) len = norm_size;
++        size_t locked = norm_base && len && !mlock(norm_base, len) ? len : 0;
++        for (Slab *s = side; s; s = s->next)
++            if (s->used && !mlock(s->base, s->used)) locked += s->used;
++        return locked;
++    }
+@@ -66 +114 @@
+-    if (arena_side) { void *p = NULL; if (posix_memalign(&p, 64, (n + 63) & ~(size_t)63)) { perror("side alloc"); exit(1); } return p; }
++    if (arena_side) return nord_side_alloc(n);
+@@ -86 +134 @@
+-    float *p = malloc(n * 4);
++    float *p = nord_side_alloc(n * 4);
+@@ -189 +236,0 @@
+-static size_t mat_total_bytes(const Mat *w) { return NF_IS_X4(w->fmt) ? w->stride * (w->M / 4) : w->stride * w->M; }
+@@ -309 +356,2 @@
+-        for (char *p = strtok(buf, ","); p && have_dg < 8; p = strtok(NULL, ",")) { if (gguf_open(&dgs[have_dg], p)) return -1; have_dg++; }
++        char *save;
++        for (char *p = strtok_r(buf, ",", &save); p && have_dg < 8; p = strtok_r(NULL, ",", &save)) { if (gguf_open(&dgs[have_dg], p)) return -1; have_dg++; }
+@@ -401,0 +450,4 @@
++            // For rank-ordered NVQ3 keep the memory layout identical but copy in file order.
++            const int ordered = nvq_ver == 3 && nvq_rank && !nvq_map && nvq_rank_E == E;
++            const uint8_t *source[3][1024];
++            size_t lengths[3][1024];
+@@ -406 +458,6 @@
+-                    if (hot[e]) { uint8_t *dst = arena_alloc(b); memcpy(dst, w.data, b); w.data = dst; }
++                    if (hot[e]) {
++                        uint8_t *dst = arena_alloc(b);
++                        if (ordered) { source[k][e] = w.data; lengths[k][e] = b; }
++                        else memcpy(dst, w.data, b);
++                        w.data = dst;
++                    }
+@@ -409,0 +467,7 @@
++            if (ordered) {
++                for (int r = 0; r < E; r++) {
++                    int e = nvq_rank[il * E + r];
++                    if (hot[e]) for (int k = 0; k < 3; k++)
++                        memcpy((void *)ms[k][e].data, source[k][e], lengths[k][e]);
++                }
++            }
+@@ -445 +509,6 @@
+-    gguf_release(&m->g); if (have_xg) gguf_release(&xg); if (have_nvq) gguf_release(&nvf); for (int i = 0; i < have_dg; i++) gguf_release(&dgs[i]);   // weights now live in the arena: drop the file pages
++    gguf_release(&m->g); if (have_xg) gguf_release(&xg); if (have_nvq) {
++        // Unlike copied dense matrices, cold expert pages remain the live weight store.
++        if (nvq_ver == 3 && !getenv("NORD_DROP_COLD"))
++            madvise(nvf.map, nvf.size, MADV_RANDOM);
++        else gguf_release(&nvf);
++    } for (int i = 0; i < have_dg; i++) gguf_release(&dgs[i]);   // weights now live in the arena: drop the file pages
+@@ -507 +576 @@
+-        n &= ~3L; m->draft_ids = malloc(n * 4); fread(m->draft_ids, 4, n, f); fclose(f); m->n_draft = n;
++        n &= ~3L; m->draft_ids = nord_side_alloc(n * 4); fread(m->draft_ids, 4, n, f); fclose(f); m->n_draft = n;
+@@ -509 +578 @@
+-        m->n_draft = m->n_vocab & ~3; m->draft_ids = malloc(m->n_draft * 4); for (int i = 0; i < m->n_draft; i++) m->draft_ids[i] = i;
++        m->n_draft = m->n_vocab & ~3; m->draft_ids = nord_side_alloc(m->n_draft * 4); for (int i = 0; i < m->n_draft; i++) m->draft_ids[i] = i;
+@@ -520,0 +590,29 @@
++
++void state_free(State *s) {
++    if (!s) return;
++    free(s->lin_idx); free(s->attn_idx);
++    free(s->gdn_state); free(s->conv_state); free(s->ple_state); free(s->tok_hist);
++    free(s->kc); free(s->vc); free(s->ik); free(s->ikp);
++    free(s->gdn_buf); free(s->conv_save); free(s->conv_in);
++    free(s->ple_save); free(s->ple_norm); free(s->h_out);
++    free(s);
++}
++
++void state_lock_hot(State *s) {
++    if (!s) return;
++#define LOCK(field) do { if (s->field && s->bytes.field) mlock(s->field, s->bytes.field); } while (0)
++    mlock(s, sizeof *s);
++    LOCK(lin_idx); LOCK(attn_idx);
++    LOCK(gdn_state); LOCK(conv_state); LOCK(ple_state); LOCK(tok_hist);
++    LOCK(gdn_buf); LOCK(conv_save); LOCK(conv_in); LOCK(ple_save); LOCK(ple_norm); LOCK(h_out);
++#undef LOCK
++#ifdef __NR_mlock2
++#ifndef MLOCK_ONFAULT
++#define MLOCK_ONFAULT 1U
++#endif
++    // MLOCK_ONFAULT keeps unused context pages demand-paged.
++#define ONFAULT(field) do { if (s->field && s->bytes.field) syscall(__NR_mlock2, s->field, s->bytes.field, MLOCK_ONFAULT); } while (0)
++    ONFAULT(kc); ONFAULT(vc); ONFAULT(ik); ONFAULT(ikp);
++#undef ONFAULT
++#endif
++}
+diff --git a/nord/nord.h b/nord/nord.h
+index a6af3fa..625796a 100644
+--- a/nord/nord.h
++++ b/nord/nord.h
+@@ -81,0 +82,3 @@
++void pool_repin(void);
++int nord_argmax(const float *x, int n);
++void nord_argmax_rows(const float *x, int n, int nrows, int *out);
+@@ -156,0 +160,4 @@
++    struct {
++        size_t lin_idx, attn_idx, gdn_state, conv_state, ple_state, tok_hist, kc, vc, ik, ikp;
++        size_t gdn_buf, conv_save, conv_in, ple_save, ple_norm, h_out;
++    } bytes;
+@@ -158,0 +166,5 @@
++void state_free(State *s);
++void state_lock_hot(State *s);
++void work_lock_hot(const Model *m);
++void *nord_side_alloc(size_t bytes);
++
+@@ -186,0 +199,17 @@
++
++typedef struct {
++    uint64_t bits[1024];
++    uint16_t ring[65536];
++    int cap, count, next;
++    long faults;
++} NordWarm;
++void nord_warm_init(NordWarm *w);
++void nord_warm_sample(NordWarm *w, long faults);
++int nord_warm_touch(NordWarm *w, int layer, int expert);
++
++typedef struct {
++    const float *src[17];  // routed experts in slot order, then shared
++    float weight[17];
++    int routed;
++} NordMix;
++void nord_mix_rows(const NordMix *rows, int n, int width, float *out);
+diff --git a/nord/pool.c b/nord/pool.c
+index 5492316..86b7073 100644
+--- a/nord/pool.c
++++ b/nord/pool.c
+@@ -13 +13,2 @@
+-static int cpu_of[64];
++static int cpu_of[64] = { -1 };
++static _Atomic int repin_gen;
+@@ -20,0 +22,10 @@
++static void repin(int tid) {
++    int cpu = cpu_of[tid];
++    if (cpu >= 0 && !cpu_isolated(cpu)) pin(cpu);
++}
++
++void pool_repin(void) {
++    atomic_fetch_add(&repin_gen, 1);
++    repin(0);
++}
++
+@@ -39 +50 @@
+-    int seen = 0;
++    int seen = 0, seen_repin = 0;
+@@ -46,0 +58,2 @@
++        int r = atomic_load_explicit(&repin_gen, memory_order_relaxed);
++        if (r != seen_repin) { repin(tid); seen_repin = r; }
+@@ -54 +67 @@
+-    int seen = 0;
++    int seen = 0, seen_repin = 0;
+@@ -60,0 +74,2 @@
++        int r = atomic_load_explicit(&repin_gen, memory_order_relaxed);
++        if (r != seen_repin) { repin(tid); seen_repin = r; }
+@@ -82,0 +98 @@
++    if (!nth) cpu_of[nth++] = -1;
+diff --git a/nord/snap.h b/nord/snap.h
+new file mode 100644
+index 0000000..ee3c467
+--- /dev/null
++++ b/nord/snap.h
+@@ -0,0 +1,277 @@
++// Serve-mode snapshots. Native little-endian format for a private, per-model directory.
++#pragma once
++#include "draft.h"
++#include <dirent.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/statvfs.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#if defined(__linux__) && !defined(MADV_PAGEOUT)
++#define MADV_PAGEOUT 21
++#endif
++
++enum { SNAPMAX = 2048 };
++typedef struct {
++    State *st, *mt;
++    int *tok, len, cap, nokv;
++    NordImg img[NORD_MAXIMG];
++    int nimg;
++} Snap;
++
++// do images a, b agree on every image that starts before position lim (same start, grid and picture)?
++static int img_same(const NordImg *a, int na, const NordImg *b, int nb, int lim) {
++    int i = 0, j = 0;
++    for (;;) {
++        int ea = i < na && a[i].start < lim, eb = j < nb && b[j].start < lim;
++        if (!ea || !eb) return ea == eb;
++        if (a[i].start != b[j].start || a[i].key != b[j].key || a[i].nx != b[j].nx || a[i].ny != b[j].ny) return 0;
++        i++; j++;
++    }
++}
++
++static void snap_free(Snap *x) {
++    state_free(x->st);
++    state_free(x->mt);
++    free(x->tok);
++    x->st = x->mt = NULL;
++    x->tok = NULL;
++    x->len = x->nimg = 0;
++}
++
++static void snap_alloc(const Model *m, Snap *x, int nokv) {
++    x->nokv = nokv;
++    State *s = x->st = state_new(m, nokv ? 1 : x->cap);
++    x->tok = malloc((size_t)x->cap * 4);
++    if (nokv) {
++        free(s->tok_hist);
++        s->bytes.tok_hist = ((size_t)x->cap + NORD_MAXT) * sizeof(int);
++        s->tok_hist = calloc(1, s->bytes.tok_hist);
++    }
++    free(s->gdn_buf); free(s->conv_save); free(s->conv_in);
++    free(s->ple_save); free(s->ple_norm); free(s->h_out);
++    s->gdn_buf = s->conv_save = s->conv_in = s->ple_save = s->ple_norm = s->h_out = NULL;
++}
++
++typedef struct {
++    char magic[8];
++    int32_t version, n_layer, na, nl, n_embd, hc, n_head_kv, head_dim;
++    int32_t ssm_d_state, ssm_n_group, ssm_dt_rank, ssm_d_conv, ple_conv_k, ple_ngram;
++    int32_t idx_dim, qsa, has_ik, has_mtp_snap, snap_len, mt_n_past, topk;
++} SnapHeader;
++_Static_assert(sizeof(SnapHeader) == 92 && sizeof(int) == 4, "snapshot layout");
++
++static SnapHeader snap_header(const Model *m, int len, int mt) {
++    int nl = 0;
++    for (int i = 0; i < m->n_layer; i++) nl += !!m->L[i].recurrent;
++    int na = m->n_layer - nl;
++    return (SnapHeader){"NRDSNP01", 1, m->n_layer, na, nl, m->n_embd, m->hc, m->n_head_kv, m->head_dim,
++        m->ssm_d_state, m->ssm_n_group, m->ssm_dt_rank, m->ssm_d_conv, m->ple_conv_k, m->ple_ngram,
++        m->idx_dim, m->qsa, m->qsa && na, mt, len, mt ? len : 0, m->n_expert_used};
++}
++
++// The same traversal measures, writes and reads the live slices. With f == NULL
++// only sizes are evaluated, so candidate scans need no State allocation.
++static size_t snap_payload(FILE *f, int writing, const SnapHeader *h, Snap *x) {
++    State *s = x ? x->st : NULL, *mt = x ? x->mt : NULL;
++    size_t bytes = 0, n = h->snap_len, row = (size_t)h->n_head_kv * h->head_dim;
++    size_t D = h->idx_dim, S = h->ssm_d_state, HE = (size_t)h->hc * h->n_embd;
++    size_t cd = (2 * h->ssm_n_group + h->ssm_dt_rank) * S;
++#define SLICE(ptr, count) do { \
++    size_t sz = (count); \
++    if (f && sz && (writing ? fwrite((ptr), 1, sz, f) : fread((ptr), 1, sz, f)) != sz) return 0; \
++    bytes += sz; \
++} while (0)
++    for (int a = 0; a < h->na; a++) {
++        size_t off = s ? a * row * s->max_ctx : 0;
++        SLICE(s->kc + off, n * row * 2);
++        SLICE(s->vc + off, n * row * 2);
++    }
++    if (h->has_ik) for (int a = 0; a < h->na; a++) {
++        SLICE(s->ik + a * D * s->max_ctx, n * D * 2);
++        SLICE(s->ikp + a * D * (s->max_ctx / h->qsa + 1), (n / h->qsa) * D * 2);
++    }
++    SLICE(s->gdn_state, (size_t)h->nl * h->ssm_dt_rank * S * S * 4);
++    SLICE(s->conv_state, (size_t)h->nl * (h->ssm_d_conv - 1) * cd * 4);
++    SLICE(s->ple_state, (h->ple_conv_k - 1) * HE * h->ple_ngram * 4);
++    SLICE(s->tok_hist, n * 4);
++    if (h->has_mtp_snap) {
++        if (f && !mt) { // target-only server reading an MTP snapshot
++            size_t tail = n * row * 4 + HE * 4;
++            if (writing || fseeko(f, tail, SEEK_CUR)) return 0;
++            return bytes + tail;
++        }
++        SLICE(mt->kc, n * row * 2);
++        SLICE(mt->vc, n * row * 2);
++        SLICE(mt->h_out, HE * 4);
++    }
++#undef SLICE
++    return bytes;
++}
++
++static int snap_name(const char *name) {
++    size_t n = strlen(name);
++    return n >= 8 && !strncmp(name, "ss_", 3) && !strcmp(name + n - 5, ".snap");
++}
++
++static void snap_trim(const char *dir, int slots) {
++    DIR *d = opendir(dir);
++    if (!d) return;
++    for (;;) {
++        int count = 0;
++        char oldest[NAME_MAX + 1];
++        struct timespec t = {0};
++        struct dirent *e;
++        while ((e = readdir(d))) {
++            struct stat st;
++            if (!snap_name(e->d_name) || fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)
++                || !S_ISREG(st.st_mode)) continue;
++            struct timespec u = st.st_mtim;
++            if (!count || u.tv_sec < t.tv_sec || (u.tv_sec == t.tv_sec && u.tv_nsec < t.tv_nsec)) {
++                t = u;
++                strcpy(oldest, e->d_name);
++            }
++            count++;
++        }
++        if (count <= slots || unlinkat(dirfd(d), oldest, 0)) break;
++        rewinddir(d);
++    }
++    closedir(d);
++}
++
++// Return an open stream positioned at the payload, pinning the checked inode.
++static FILE *snap_probe(const char *path, const Model *m, int need_mt, const int *in, int n,
++                        int min_len, SnapHeader *h) {
++    FILE *f = fopen(path, "rb");
++    if (!f) return NULL;
++    struct stat st;
++    int tok[SNAPMAX];
++    if (fread(h, 1, sizeof *h, f) != sizeof *h) goto miss;
++    int len = h->snap_len;
++    if (len < 1 || len > SNAPMAX || len < min_len || len >= n ||
++        (need_mt && !h->has_mtp_snap) || !img_same(NULL, 0, nord_img, nord_nimg, len)) goto miss;
++    SnapHeader want = snap_header(m, len, !!h->has_mtp_snap);
++    if (memcmp(&want, h, sizeof want) || fstat(fileno(f), &st) ||
++        st.st_size != (off_t)(sizeof *h + len * 4 + snap_payload(NULL, 0, h, NULL)) ||
++        fread(tok, 4, len, f) != (size_t)len || memcmp(tok, in, len * 4)) goto miss;
++    return f;
++miss:
++    fclose(f);
++    return NULL;
++}
++
++static int snap_save(const char *dir, int slots, const Model *m, Drafter *dm, Snap *x) {
++    int len = x->len;
++    if (x->nokv || x->nimg || len <= 0 || len > SNAPMAX || len > x->cap ||
++        (dm && (!x->mt || x->mt->n_past != len))) return 0;
++    SnapHeader h = snap_header(m, len, dm && x->mt);
++    if (h.has_ik != (x->st->ik != NULL)) return 0;
++    double t = now_sec();
++    uint64_t hash = UINT64_C(14695981039346656037);
++    const unsigned char *p = (const unsigned char *)x->tok;
++    for (int i = 0; i < len * 4; i++) hash = (hash ^ p[i]) * UINT64_C(1099511628211);
++    char path[PATH_MAX], tmp[PATH_MAX];
++    if (snprintf(path, sizeof path, "%s/ss_%d_%016llx.snap", dir, len, (unsigned long long)hash) >= PATH_MAX ||
++        snprintf(tmp, sizeof tmp, "%s/.tmp_%d.snap", dir, (int)getpid()) >= PATH_MAX) return 0;
++    SnapHeader old;
++    FILE *f = snap_probe(path, m, dm != NULL, x->tok, len + 1, len, &old);
++    if (f) {
++        fclose(f);
++        utimensat(AT_FDCWD, path, NULL, 0);
++        return 1;
++    }
++    // A full tmpfs cannot stage a fourth file. Reclaim only the oldest
++    // snapshots required for this insert. Keep atomic temp + rename.
++    const size_t need = sizeof h + (size_t)len * 4 + snap_payload(NULL, 0, &h, NULL);
++    struct statvfs fs;
++    if (!statvfs(dir, &fs) && fs.f_frsize) {
++        const size_t blocks = (need + fs.f_frsize - 1) / fs.f_frsize;
++        if (blocks > fs.f_blocks) return 0;
++        int limit = slots;
++        while (fs.f_bavail < blocks && limit > 0) {
++            snap_trim(dir, --limit);
++            if (statvfs(dir, &fs)) return 0;
++        }
++        if (fs.f_bavail < blocks) return 0;
++    }
++    f = fopen(tmp, "wb");
++    if (!f) return 0;
++    size_t payload = 0;
++    if (fwrite(&h, 1, sizeof h, f) == sizeof h && fwrite(x->tok, 4, len, f) == (size_t)len)
++        payload = snap_payload(f, 1, &h, x);
++    int ok = payload && !ferror(f);
++    if (fclose(f) || !ok || rename(tmp, path)) {
++        unlink(tmp);
++        return 0;
++    }
++    size_t bytes = sizeof h + len * 4 + payload;
++#ifdef MADV_PAGEOUT
++    int fd = getenv("NORD_SNAP_LAZY") ? -1 : open(path, O_RDONLY);
++    if (fd >= 0) {
++        void *map = mmap(NULL, bytes, PROT_READ, MAP_SHARED | MAP_POPULATE, fd, 0);
++        if (map != MAP_FAILED) {
++            madvise(map, bytes, MADV_PAGEOUT);
++            munmap(map, bytes);
++        }
++        close(fd);
++    }
++#endif
++    fprintf(stderr, "snap cache: saved %s (%d tok, %.1f MB in %.1f ms)\n", path, len, bytes / 1e6, (now_sec() - t) * 1e3);
++    snap_trim(dir, slots);
++    return 1;
++}
++
++static Snap *snap_match(const char *dir, const Model *m, Drafter *dm, Snap *ss, Snap *best,
++                        const int *in, int n) {
++    double t = now_sec();
++    DIR *d = opendir(dir);
++    if (!d) return best;
++    FILE *chosen = NULL;
++    SnapHeader h = {0};
++    char path[PATH_MAX];
++    struct dirent *e;
++    // Include ties to refresh a resident system prefix even when ps wins the tie.
++    int min_len = best ? best->len : 1;
++    while ((e = readdir(d))) {
++        char candidate[PATH_MAX];
++        if (!snap_name(e->d_name) ||
++            snprintf(candidate, sizeof candidate, "%s/%s", dir, e->d_name) >= PATH_MAX) continue;
++        SnapHeader next;
++        FILE *f = snap_probe(candidate, m, dm != NULL, in, n, min_len, &next);
++        if (!f) continue;
++        if (chosen) fclose(chosen);
++        chosen = f;
++        h = next;
++        min_len = h.snap_len + 1;
++        strcpy(path, candidate);
++    }
++    closedir(d);
++    if (!chosen) return best;
++    int len = h.snap_len;
++    if (best && best->len == len) {
++        fclose(chosen);
++    } else if (ss->len == len && !ss->nimg && !memcmp(ss->tok, in, len * 4)) {
++        fclose(chosen);
++        best = ss;
++    } else {
++        if (!ss->st) snap_alloc(m, ss, 0);
++        if (dm && !ss->mt) ss->mt = drafter_mtp_snap_new(dm, ss->cap);
++        ss->len = 0; // a failed read may have overwritten part of the previous state
++        size_t payload = snap_payload(chosen, 0, &h, ss);
++        int ok = payload && fgetc(chosen) == EOF && !ferror(chosen);
++        if (fclose(chosen) || !ok) return best == ss ? NULL : best;
++        memcpy(ss->tok, in, len * 4);
++        ss->st->n_past = ss->len = len;
++        ss->st->pending = ss->st->spec = ss->nimg = 0;
++        if (dm) ss->mt->n_past = h.mt_n_past;
++        best = ss;
++        size_t bytes = sizeof h + len * 4 + payload;
++        fprintf(stderr, "snap cache: loaded %s (%d tok, %.1f MB in %.1f ms)\n", path, len, bytes / 1e6, (now_sec() - t) * 1e3);
++    }
++    utimensat(AT_FDCWD, path, NULL, 0);
++    return best;
++}

@@ -1,0 +1,932 @@
+diff --git a/nord/draft.c b/nord/draft.c
+index d15b5c4..77be9ae 100644
+--- a/nord/draft.c
++++ b/nord/draft.c
+@@ -59,0 +60,2 @@
++    extern int retry47;
++    if(retry47 && P-x->mv>=12) mt_catchup(x,ctx,P);
+diff --git a/nord/exact.h b/nord/exact.h
+new file mode 100644
+index 0000000..67d3abe
+--- /dev/null
++++ b/nord/exact.h
+@@ -0,0 +1,43 @@
++// Reproduce the single-row path in each four-row tile. No extra pool
++// barriers per token. Only the accepted prefix may update live state.
++static void ordered_unit(void *vc,int u0,int tid){
++    GdnCtx *c=vc;
++    const int S=c->m->ssm_d_state,Hv=c->m->ssm_dt_rank;
++    const int h=u0/GDN_JB,jb=u0%GDN_JB,T=c->np+c->N,commit=c->spec?c->np:T;
++    const GdnHead *H=&gdn_heads[h];
++    const float scale=1.0f/sqrtf((float)S);
++    float *st=c->state+(size_t)h*S*S;
++    for(int j=jb*(S/GDN_JB);j<(jb+1)*(S/GDN_JB);j+=4){
++        float buf[4*S],*base=st+(size_t)j*S;
++        memcpy(buf,base,4*S*sizeof(float));
++        for(int t=0;t<T;t++){
++            v4f p[4]={0},q[4]={0};
++            for(int i=0;i<S;i+=4){
++                v4f k,y={0};memcpy(&k,H->k[t]+i,16);
++                if(H->q[t]) memcpy(&y,H->q[t]+i,16);
++                for(int r=0;r<4;r++){
++                    v4f x;memcpy(&x,buf+r*S+i,16);
++                    p[r]+=x*k;q[r]+=x*y;
++                }
++            }
++            float d[4];
++            for(int r=0;r<4;r++){
++                d[r]=H->b[t]*(H->v[t][j+r]-H->g[t]*hsum4(p[r]));
++                if(t>=c->np){
++                    float y=H->g[t]*hsum4(q[r]);
++                    y+=d[r]*H->kq[t][t];
++                    c->out[(size_t)(t-c->np)*Hv*S+h*S+j+r]=y*scale;
++                }
++            }
++            if(t+1==T && t+1!=commit) break;
++            for(int i=0;i<S;i+=4){
++                v4f k;memcpy(&k,H->k[t]+i,16);
++                for(int r=0;r<4;r++){
++                    v4f x;memcpy(&x,buf+r*S+i,16);
++                    x*=H->g[t];x+=k*d[r];memcpy(buf+r*S+i,&x,16);
++                }
++            }
++            if(t+1==commit) memcpy(base,buf,4*S*sizeof(float));
++        }
++    }
++}
+diff --git a/nord/forward.c b/nord/forward.c
+index d475bf6..f7c5d1a 100644
+--- a/nord/forward.c
++++ b/nord/forward.c
+@@ -3,0 +4,2 @@
++#include "p4_admission.h"
++extern int nfa_decode,legacy47;
+@@ -685,0 +688 @@
++#include "exact.h"
+@@ -732 +735 @@
+-    if (gdnc && Hv <= 64) { pool_run(gdn_gram_unit, &gc, Hv); pool_run(gdn_chunk_unit, &gc, Hv * GDN_JB); }
++    if (gdnc && Hv <= 64) { pool_run(gdn_gram_unit, &gc, Hv); pool_run(!legacy47 && nfa_decode && (gc.np||gc.spec) ? ordered_unit : gdn_chunk_unit, &gc, Hv * GDN_JB); }
+@@ -1129,0 +1133 @@
++#include "p4_dispatch.h"
+@@ -1188,0 +1193,3 @@
++    int waiting=0;
++    int dm=shared_first && dm_eligible(m,L,il,N,U) && dm_prepare(L,il,U,ue,&waiting);
++    if (!dm) {
+@@ -1215,0 +1223 @@
++    }
+@@ -1229 +1237,2 @@
+-    prof_bytes[P_MOE_UP] += run_mm(jg, nj); nord_uexp += U; nord_ffn_calls++;
++    int ov=dm && waiting && p4_cpu(L,jg,U,ue,E,FF,FS);
++    prof_bytes[P_MOE_UP] += dm ? dm_gate(jg,U,waiting,L,ue,uo,N,ov) : run_mm(jg,nj); nord_uexp += U; nord_ffn_calls++;
+@@ -1231,0 +1241 @@
++    if(!ov){
+@@ -1237 +1247 @@
+-        jg[nj++] = (MMJ){ &L->e_down[ue[u]], &ah[u], W.e_o + (size_t)uo[u] * E, E, 1.0f };
++        jg[nj++] = (MMJ){ dm && binding[u]>=0 ? &view[u][2] : &L->e_down[ue[u]], &ah[u], W.e_o + (size_t)uo[u] * E, E, 1.0f };
+@@ -1242,0 +1253 @@
++    }
+@@ -1256,0 +1268 @@
++    if(dm)p4_after_mix(U);
+diff --git a/nord/main.c b/nord/main.c
+index 9801565..0d20952 100644
+--- a/nord/main.c
++++ b/nord/main.c
+@@ -6,0 +7,3 @@
++extern int legacy47;
++extern void dm_begin(void), p4_finish(void);
++int retry47;
+@@ -287,0 +291,4 @@
++            const char *old47=getenv("NFA_M47_LEGACY");
++            legacy47=old47 && !strcmp(old47,"1");
++            int pause=0,rounds=0,saved=0,probe=0;
++            retry47=0;
+@@ -346,0 +354 @@
++            if (ngot<max && tok!=stop) dm_begin();
+@@ -356 +364,13 @@
+-                if (!nd && dm && mk > 0) nd = dm->draft(dm, ctxt, len, mk, draft);
++                int attempt=0;
++                if (!nd && dm && mk>0) {
++                    int left=max-ngot;
++                    if(legacy47) nd=dm->draft(dm,ctxt,len,mk,draft);
++                    else if(left>1) {
++                        if(pause) { if(!--pause) probe=1; }
++                        else {
++                            attempt=1; retry47=probe;
++                            nd=dm->draft(dm,ctxt,len,mk<left?mk:left-1,draft);
++                            retry47=0;
++                        }
++                    }
++                }
+@@ -371,0 +392,10 @@
++                if(attempt) {
++                    if(probe) { if(a==1) pause=12; probe=0; }
++                    else {
++                        saved+=a-1;
++                        if(++rounds==10) {
++                            if(saved<5) pause=12;
++                            rounds=saved=0;
++                        }
++                    }
++                }
+@@ -375,0 +406 @@
++            p4_finish();
+diff --git a/nord/model.c b/nord/model.c
+index 07e8ad0..deb2ae2 100644
+--- a/nord/model.c
++++ b/nord/model.c
+@@ -250,0 +251 @@
++const GGUF *dm_file(void) { return have_nvq ? &nvf : NULL; }
+diff --git a/nord/p4_admission.h b/nord/p4_admission.h
+new file mode 100644
+index 0000000..54e613a
+--- /dev/null
++++ b/nord/p4_admission.h
+@@ -0,0 +1,211 @@
++#pragma once
++#include "p4_aio.h"
++
++enum { P4_WINDOW = 32, P4_KEYS = 40 * 256 };
++typedef struct {
++    int selected, self, published, used, wasted;
++} P4Counts;
++typedef struct {
++    uint64_t wave;
++    P4Counts bin[P4_WINDOW], recent;
++    long pf_published, pf_used, pf_wasted, boost;
++    int m, cool, cold;
++} P4Control;
++
++static inline void p4_tick(P4Control *c) {
++    P4Counts *b = c->bin + (++c->wave % P4_WINDOW);
++    c->recent.selected -= b->selected;
++    c->recent.self -= b->self;
++    c->recent.published -= b->published;
++    c->recent.used -= b->used;
++    c->recent.wasted -= b->wasted;
++    *b = (P4Counts){0};
++}
++static inline void p4_observe(P4Control *c, int selected, int self) {
++    P4Counts *b = c->bin + c->wave % P4_WINDOW;
++    b->selected += selected;
++    b->self += self;
++    c->recent.selected += selected;
++    c->recent.self += self;
++    if (c->wave % 8)
++        return;
++    P4Counts v = c->recent;
++    if (c->cool) {
++        c->cool--;
++        c->cold = 0;
++        return;
++    }
++    if (v.selected < 64)
++        return;
++    int misses = v.selected - v.self;
++    int waste = v.published >= 16 && 100 * v.used < 28 * v.published;
++    if (1000 * v.self >= 935 * v.selected || waste) {
++        if (c->m) {
++            c->m--;
++            c->cool = 1;
++        }
++        c->cold = 0;
++    } else if (100 * misses >= 8 * v.selected && c->m < 2) {
++        if (++c->cold >= 2 || 100 * misses >= 16 * v.selected) {
++            c->m++;
++            c->cool = 1;
++            c->cold = 0;
++        }
++    } else
++        c->cold = 0;
++}
++static inline uint64_t p4_publish(P4Control *c) {
++    c->pf_published++;
++    c->recent.published++;
++    c->bin[c->wave % P4_WINDOW].published++;
++    return c->wave;
++}
++static inline void p4_account(P4Control *c, uint64_t stamp, int used) {
++    if (used)
++        c->pf_used++;
++    else
++        c->pf_wasted++;
++    if (c->wave - stamp >= P4_WINDOW)
++        return;
++    P4Counts *b = c->bin + stamp % P4_WINDOW;
++    if (used) {
++        b->used++;
++        c->recent.used++;
++    } else {
++        b->wasted++;
++        c->recent.wasted++;
++    }
++}
++
++typedef enum { DEMAND, NEEDED_PREFETCH, BACKGROUND_PREFETCH } P4Priority;
++typedef struct {
++    int key, refs;
++    uint64_t age, published, last_demand, protect_until;
++    P4Priority priority;
++} P4Slot;
++typedef struct {
++    P4IO io;
++    P4Control control;
++    int capacity, index[P4_KEYS];
++    uint64_t age;
++    P4Slot slot[DM_CAP];
++} P4Cache;
++
++static inline void p4_evict(P4Cache *c, int s) {
++    P4Slot *v = c->slot + s;
++    P4Read *r = c->io.req + s;
++    if (v->refs || r->state == P4_IN_FLIGHT || r->state == P4_RESERVED)
++        abort();
++    if (v->age)
++        c->index[v->key] = 0;
++    if (v->published)
++        p4_account(&c->control, v->published, 0);
++    *v = (P4Slot){0};
++    *r = (P4Read){0};
++}
++
++static inline int p4_resize(P4Cache *c, int target) {
++    if ((unsigned)target > DM_CAP || (!c->io.pool && target))
++        return 0;
++    if (target < c->capacity) {
++        for (int i = target; i < c->capacity; i++)
++            if (c->slot[i].refs || c->io.req[i].state == P4_RESERVED)
++                return 0;
++        p4_drain(&c->io);
++        for (int i = target; i < c->capacity; i++)
++            p4_evict(c, i);
++        if (!c->io.quarantine && madvise(p4_dst(&c->io, target), (size_t)(c->capacity - target) * DM_BYTES, MADV_DONTNEED))
++            return 0;
++    }
++    c->capacity = target;
++    return 1;
++}
++
++static inline void p4_begin_wave(P4Cache *c) {
++    c->io.paused = 0;
++    p4_tick(&c->control);
++}
++
++// Pin all existing demand keys before allocating any missing keys.
++static inline int p4_pin(P4Cache *c, int key) {
++    if ((unsigned)key >= P4_KEYS)
++        return -1;
++    int s = c->index[key] - 1;
++    if (s < 0)
++        return -1;
++    P4Slot *v = c->slot + s;
++    P4State state = c->io.req[s].state;
++    if (state == P4_FAILED && !v->refs) {
++        p4_evict(c, s);
++        return -1;
++    }
++    if (v->priority == BACKGROUND_PREFETCH) {
++        if (state == P4_IN_FLIGHT) {
++            v->priority = NEEDED_PREFETCH;
++            c->control.boost++;
++        } else
++            v->priority = DEMAND;
++    }
++    if (v->last_demand && c->control.wave - v->last_demand <= 2 * P4_WINDOW)
++        v->protect_until = c->control.wave + 2 * P4_WINDOW;
++    v->last_demand = c->control.wave;
++    v->age = ++c->age;
++    v->refs++;
++    return s;
++}
++
++static inline int p4_claim(P4Cache *c, int key, off_t off, int bg) {
++    if ((unsigned)key >= P4_KEYS || !p4_aligned(&c->io, off))
++        return -1;
++    if (c->index[key])
++        return bg ? -1 : p4_pin(c, key);
++    int victim = -1;
++    for (int i = 0; i < c->capacity; i++) {
++        P4Slot *v = c->slot + i;
++        if (!v->age) {
++            victim = i;
++            break;
++        }
++        P4State st = c->io.req[i].state;
++        if (v->refs || st == P4_IN_FLIGHT || st == P4_RESERVED)
++            continue;
++        if (bg && v->priority != BACKGROUND_PREFETCH)
++            continue;
++        if (victim < 0 || v->age < c->slot[victim].age)
++            victim = i;
++    }
++    if (victim < 0) {
++        if (!bg)
++            c->io.paused = 1;
++        return -1;
++    }
++    p4_evict(c, victim);
++    c->slot[victim] = (P4Slot){.key = key,
++                               .refs = !bg,
++                               .age = ++c->age,
++                               .last_demand = bg ? 0 : c->control.wave,
++                               .priority = bg ? BACKGROUND_PREFETCH : DEMAND};
++    c->index[key] = victim + 1;
++    p4_reserve(&c->io, victim, off, bg);
++    return victim;
++}
++
++static inline unsigned char *p4_view(P4Cache *c, int s) {
++    P4Slot *v = c->slot + s;
++    if (!v->refs || c->io.req[s].state != P4_READY)
++        return NULL;
++    if (v->published) {
++        p4_account(&c->control, v->published, 1);
++        v->published = 0;
++        v->priority = DEMAND;
++    }
++    return p4_dst(&c->io, s);
++}
++static inline void p4_release(P4Cache *c, int s) {
++    P4Slot *v = c->slot + s;
++    if (v->refs <= 0 || c->io.req[s].state == P4_IN_FLIGHT || c->io.req[s].state == P4_RESERVED)
++        abort();
++    if (!--v->refs && c->io.req[s].state == P4_FAILED)
++        p4_evict(c, s);
++}
++
+diff --git a/nord/p4_aio.h b/nord/p4_aio.h
+new file mode 100644
+index 0000000..0c0d9e3
+--- /dev/null
++++ b/nord/p4_aio.h
+@@ -0,0 +1,253 @@
++#pragma once
++// One dispatch owner. The kernel owns only the accepted prefix, through CQ delivery.
++// Define _GNU_SOURCE before including libc headers.
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/aio_abi.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++
++enum { DM_BYTES = 206 * 4096, DM_MAX = 128, DM_CAP = 1024, P4_MAX_QD = 64 };
++typedef enum { P4_EMPTY, P4_RESERVED, P4_IN_FLIGHT, P4_READY, P4_FAILED } P4State;
++typedef struct {
++    struct iocb cb;
++    P4State state;
++    int speculative;
++    uint64_t done;
++} P4Read;
++typedef struct {
++    aio_context_t ctx;
++    int fd, qd, pending, spec, paused, quarantine;
++    unsigned char *pool;
++    size_t size;
++    P4Read req[DM_CAP];
++    uint64_t serial, clock;
++    struct {
++        long peak, over16, waits;
++        double refill_wait;
++        long batches, accepted, completed, sync, full, again, partial, rejected, errors, shorts;
++    } stats;
++} P4IO;
++
++static inline unsigned char *p4_dst(P4IO *q, int s) {
++    return q->pool + (size_t)s * DM_BYTES;
++}
++
++static inline int p4_open(P4IO *q, int filefd, const char *path, int qd) {
++    *q = (P4IO){.fd = -1, .qd = qd};
++    struct stat a, b;
++    if (qd < 1 || qd > P4_MAX_QD || sysconf(_SC_PAGESIZE) != 4096 || !path || fstat(filefd, &a) ||
++        !S_ISREG(a.st_mode))
++        return 0;
++    int fd = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
++    if (fd < 0)
++        return 0;
++    if (fstat(fd, &b) || b.st_dev != a.st_dev || b.st_ino != a.st_ino || b.st_size != a.st_size) {
++        close(fd);
++        return 0;
++    }
++    void *pool = mmap(NULL, (size_t)DM_CAP * DM_BYTES, PROT_READ | PROT_WRITE,
++                      MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++    if (pool == MAP_FAILED) {
++        close(fd);
++        return 0;
++    }
++    q->pool = pool;
++    q->fd = fd;
++    q->size = a.st_size;
++    if (!(fcntl(fd,F_GETFL) & O_DIRECT) || syscall(__NR_io_setup, qd, &q->ctx) < 0) {
++        munmap(pool,(size_t)DM_CAP*DM_BYTES);
++        close(fd);
++        q->pool=NULL; q->fd=-1; q->ctx=0;
++        return 0;
++    }
++    return 1;
++}
++
++static inline int p4_aligned(P4IO *q, off_t off) {
++    return off >= 0 && !(off % 4096) && q->size >= DM_BYTES && (size_t)off <= q->size - DM_BYTES;
++}
++
++static inline void p4_reserve(P4IO *q, int s, off_t off, int speculative) {
++    if ((unsigned)s >= DM_CAP || !p4_aligned(q, off) || q->req[s].state != P4_EMPTY)
++        abort();
++    P4Read *r = q->req + s;
++    *r = (P4Read){.state = P4_RESERVED, .speculative = speculative};
++    r->cb = (struct iocb){.aio_data = (++q->serial << 16) | (unsigned)s,
++                          .aio_lio_opcode = IOCB_CMD_PREAD,
++                          .aio_fildes = q->fd,
++                          .aio_buf = (uintptr_t)p4_dst(q, s),
++                          .aio_nbytes = DM_BYTES,
++                          .aio_offset = off};
++}
++
++static inline void p4_result(P4IO *q, P4Read *r, int64_t res, int64_t res2) {
++    r->done = ++q->clock;
++    if (res == DM_BYTES && !res2)
++        r->state = P4_READY;
++    else {
++        r->state = P4_FAILED;
++        q->stats.errors++;
++        q->stats.shorts += (res >= 0 && res < DM_BYTES);
++        q->paused = 1;
++    }
++}
++
++#ifndef P4_SUBMIT
++#define P4_SUBMIT(ctx, n, list) syscall(__NR_io_submit, ctx, n, list)
++#endif
++#ifndef P4_GET
++#define P4_GET(ctx, min, n, ev, ts) syscall(__NR_io_getevents, ctx, min, n, ev, ts)
++#endif
++
++static inline int p4_harvest(P4IO *q, int block);
++
++// Callers submit distinct reservations, all demand or all speculative.
++// Keep ownership of the unaccepted suffix until the next submission.
++static inline int p4_submit(P4IO *q, const int *ids, int n) {
++    if (n < 0 || n > DM_MAX)
++        abort();
++    if (!n)
++        return 0;
++    int bg = q->req[ids[0]].speculative;
++    for (int i = 0; i < n; i++)
++        if (q->req[ids[i]].state != P4_RESERVED || q->req[ids[i]].speculative != bg)
++            abort();
++    if (!bg) {
++        if (n > q->stats.peak)
++            q->stats.peak = n;
++        if (n > 16)
++            q->stats.over16 += n - 16;
++    }
++    int sent = 0, stalled = 0;
++    while (sent < n && q->ctx) {
++        int room = q->qd - q->pending;
++        if (!room || (stalled && q->pending)) {
++            if (bg)
++                break;
++            if (!room) q->stats.full++;
++            int rc=p4_harvest(q,1);
++            if (rc <= 0)
++                break;
++            stalled = 0;
++            continue;
++        }
++        int ask = n - sent < room ? n - sent : room;
++        struct iocb *list[P4_MAX_QD];
++        for (int i = 0; i < ask; i++)
++            list[i] = &q->req[ids[sent + i]].cb;
++        q->stats.batches++;
++        int got;
++        do
++            got = P4_SUBMIT(q->ctx, ask, list);
++        while (got < 0 && errno == EINTR);
++        if (got < 0) {
++            if (errno != EAGAIN) {
++                q->stats.rejected++;
++                break;
++            }
++            q->stats.again++;
++            got = 0;
++        } else if (got < ask)
++            q->stats.partial++;
++        if (!got) {
++            if (bg || ++stalled >= 3)
++                break;
++            continue;
++        }
++        stalled = 0;
++        for (int i = 0; i < got; i++)
++            q->req[ids[sent + i]].state = P4_IN_FLIGHT;
++        q->pending += got;
++        q->spec += bg ? got : 0;
++        q->stats.accepted += got;
++        sent += got;
++        if (bg)
++            break;
++    }
++    if (sent < n)
++        q->paused = 1;
++    for (int i = sent; i < n; i++) {
++        P4Read *r = q->req + ids[i];
++        if (bg) {
++            r->state = P4_EMPTY;
++        } else {
++            // Kernel never accepted this suffix. Use the original mapped Mat.
++            p4_result(q,r,-EIO,0);
++        }
++    }
++    return sent;
++}
++
++static inline void p4_destroy_ctx(P4IO *q) {
++    if (q->ctx) {
++        int rc;
++        do
++            rc = syscall(__NR_io_destroy, q->ctx);
++        while (rc < 0 && errno == EINTR);
++        if (rc < 0)
++            q->quarantine=1; // retain the mapping until process exit if kernel ownership is uncertain
++        q->ctx = 0;
++    }
++}
++
++static inline int p4_harvest(P4IO *q, int block) {
++    if (!q->pending)
++        return 0;
++    struct io_event events[P4_MAX_QD];
++    struct timespec zero = {0};
++    int n;
++    do
++        n = P4_GET(q->ctx, block ? 1 : 0, q->pending, events, block ? NULL : &zero);
++    while (n < 0 && errno == EINTR && block);
++    if (n < 0) {
++        if (errno == EINTR)
++            return 0;
++broken:
++        p4_destroy_ctx(q);
++        for (int s = 0; s < DM_CAP; s++)
++            if (q->req[s].state == P4_IN_FLIGHT)
++                p4_result(q, q->req + s, -EIO, 0);
++        q->spec = q->pending = 0;
++        return -1;
++    }
++    for (int i = 0; i < n; i++) {
++        struct io_event *ev = events + i;
++        unsigned s = ev->data & 65535;
++        if (s>=DM_CAP || q->req[s].state!=P4_IN_FLIGHT ||
++            ev->data!=q->req[s].cb.aio_data || ev->obj!=(uintptr_t)&q->req[s].cb)
++            goto broken;
++        P4Read *r=q->req+s;
++        q->pending--;
++        q->spec -= r->speculative;
++        q->stats.completed++;
++        p4_result(q, r, ev->res, ev->res2);
++    }
++    return n;
++}
++
++static inline int p4_wait(P4IO *q, int s) {
++    while (q->req[s].state == P4_IN_FLIGHT)
++        p4_harvest(q, 1);
++    return q->req[s].state == P4_READY;
++}
++static inline void p4_drain(P4IO *q) {
++    while (q->pending)
++        p4_harvest(q, 1);
++}
++static inline void p4_close(P4IO *q) {
++    p4_drain(q);
++    p4_destroy_ctx(q);
++    if (q->pool && !q->quarantine) {
++        close(q->fd);
++        munmap(q->pool, (size_t)DM_CAP * DM_BYTES);
++        q->pool = NULL;
++        q->fd = -1;
++    }
++}
+diff --git a/nord/p4_dispatch.h b/nord/p4_dispatch.h
+new file mode 100644
+index 0000000..0f464ab
+--- /dev/null
++++ b/nord/p4_dispatch.h
+@@ -0,0 +1,227 @@
++#pragma once
++// Included from the p2 Nord forward translation unit, after its Work and MMJ definitions.
++#include "p4_admission.h"
++#include "ready.h"
++#include <stdio.h>
++
++#ifndef P4_RESIDENT
++#define P4_RESIDENT nfa44_resident
++#endif
++
++const GGUF *dm_file(void);
++extern const char *nord_experts_path;
++static const GGUF *df;
++static P4Cache store;
++static char route;
++static int p4_overlap=1;
++static Mat view[DM_MAX][3];
++static int binding[DM_MAX], held[DM_MAX];
++static void dm_resize(int n) {
++    if (!p4_resize(&store,n)) route='A';
++}
++static void dm_budget(void) {
++    FILE *f = fopen("/proc/meminfo", "r");
++    char line[128];
++    long kb = 0;
++    if (f) {
++        while (fgets(line, sizeof line, f))
++            if (sscanf(line, "MemAvailable: %ld", &kb) == 1)
++                break;
++        fclose(f);
++    }
++    long mb = kb / 1024;
++    int cap = store.capacity;
++    if (mb < 3000)
++        dm_resize(0);
++    else if (mb < 3200)
++        dm_resize(cap > 256 ? cap - 256 : 0);
++    else if (mb >= 3550 && cap < DM_CAP)
++        dm_resize(cap + 128);
++}
++int legacy47;
++void dm_begin(void) {
++    route='A';
++    if (legacy47 || store.io.quarantine || !(df=dm_file())) return;
++    if (!p4_open(&store.io,df->fd,nord_experts_path,64)) return;
++    route='D';
++    dm_budget();
++}
++void p4_finish(void) {
++    route='A';
++    if (!store.io.pool || store.io.quarantine) return;
++    p4_drain(&store.io);
++    dm_resize(0);
++    p4_close(&store.io);
++    if (!store.io.quarantine) memset(&store,0,sizeof store);
++    memset(view,0,sizeof view);
++    memset(&rb,0,sizeof rb);
++}
++static int dm_eligible(const Model *m, const Layer *l, int il, int n, int u) {
++    return !store.io.paused && store.io.ctx && route == 'D' && nfa_decode && l->nvq_exps && (unsigned)il < 40 && m->n_layer == 40 &&
++           n > 0 && n <= 16 && u > 0 && u <= DM_MAX && m->n_expert == 256 && m->n_expert_used == 8;
++}
++
++// 0 for other layouts, 1 for a full direct span, 2 for a valid unpadded tail.
++static int dm_span(const Mat *a, const Mat *b, const Mat *d) {
++    const Mat *part[] = {a, b, d};
++    uintptr_t base = (uintptr_t)df->map, p = (uintptr_t)a->data;
++    if (p < base || p % 4096 || p - base > df->size)
++        return 0;
++    size_t size = 0, left = df->size - (p - base);
++    for (int i = 0; i < 3; i++) {
++        const Mat *m = part[i];
++        if (m->fmt != NF_NVQ2 || m->gpu || m->dsp || (uintptr_t)m->data != p + size || m->M <= 0 ||
++            m->stride > DM_BYTES / (size_t)m->M)
++            return 0;
++        size += nvq_blob_bytes(m);
++    }
++    if (size != DM_BYTES - 512 || left < size)
++        return 0;
++    return left >= DM_BYTES && p4_aligned(&store.io, p - base) ? 1 : 2;
++}
++
++static int dm_prepare(const Layer *l, int il, int count, const int *ids, int *tasks) {
++    int layout[DM_MAX];
++    for (int u = 0; u < count; u++) {
++        int e = ids[u];
++        if ((unsigned)e >= 256)
++            return 0;
++        const Mat *a = l->e_gate + e, *b = l->e_up + e, *d = l->e_down + e;
++        if (nord_ptr_in_arena(a->data)) {
++            if (!nord_ptr_in_arena(b->data) || !nord_ptr_in_arena(d->data))
++                return 0;
++            layout[u] = 0;
++        } else {
++            if (!(layout[u] = dm_span(a, b, d)))
++                return 0;
++        }
++    }
++    if (!il)
++        dm_budget();
++    if (!store.capacity || route!='D') return 0;
++    p4_begin_wave(&store);
++    int n = 0, queue[DM_MAX], waiting = 0;
++    for (int u = 0; u < count; u++) {
++        binding[u] = held[u] = -1;
++        if (!layout[u]) {
++            continue;
++        }
++        int s = p4_pin(&store, il * 256 + ids[u]);
++        if (s >= 0) {
++            held[u] = s;
++        }
++    }
++    if (!waiting && store.io.pending)
++        p4_harvest(&store.io, 0);
++    for (int u = 0; u < count; u++) {
++        if (!layout[u] || held[u] >= 0)
++            continue;
++        int e = ids[u];
++        uintptr_t p = (uintptr_t)l->e_gate[e].data;
++        if (P4_RESIDENT(p, p + DM_BYTES - 512, 0)) {
++            continue;
++        }
++        if (layout[u] == 2)
++            continue;
++        int s = p4_claim(&store, il * 256 + e, p - (uintptr_t)df->map, 0);
++        if (s < 0)
++            continue;
++        held[u] = s;
++        queue[n++] = s;
++        waiting++;
++    }
++    if (n)
++        p4_submit(&store.io, queue, n);
++    *tasks = waiting;
++    return 1;
++}
++
++static void dm_bind(const Layer *l, int u, int e, int s) {
++    unsigned char *base = p4_view(&store, s);
++    if (!base) {
++        return;
++    }
++    view[u][0] = l->e_gate[e];
++    view[u][1] = l->e_up[e];
++    view[u][2] = l->e_down[e];
++    for (int j = 0; j < 3; j++)
++        view[u][j].data = base + ((uintptr_t)view[u][j].data - (uintptr_t)l->e_gate[e].data);
++    binding[u] = s;
++}
++
++static int p4_cpu(const Layer *l, const MMJ *jobs, int count, const int *ids, int E, int FF, int FS) {
++    if (!p4_overlap || E != 2048 || FF != 512 || FS != 512)
++        return 0;
++    for (int k = 0; k <= count; k++) {
++        const Mat *d = k ? l->e_down + ids[k - 1] : &l->sh_down;
++        if (d->gpu || d->dsp || d->M != E || d->K != 512)
++            return 0;
++        for (int j = 2 * k; j < 2 * k + 2; j++) {
++            const Mat *a = jobs[j].m;
++            if (a->gpu || a->dsp || a->M != jobs[j].ldy || mat_act_type(a) != jobs[j].x->type)
++                return 0;
++        }
++    }
++    return 1;
++}
++
++// Hot and shared work overlap the first batch. Dispatch each available CQ group
++// without waiting for a slower expert. Only the owner enters the global pool.
++static double dm_gate(MMJ *jobs, int count, int waiting, const Layer *l, const int *ids, const int *uo,
++                      int N, int ov) {
++    MMJ batch[2 * DM_MAX + 2];
++    int sent[DM_MAX] = {0}, left = count, pairs = 1;
++    batch[0] = jobs[0];
++    batch[1] = jobs[1];
++    if (ov)
++        set_pair(0, &l->sh_down, W.sh_o, W.a_shh.b);
++    double bytes = 0;
++
++    while (left || pairs) {
++        int order[DM_MAX], n = 0;
++        for (int u = 0; u < count; u++)
++            if (!sent[u]) {
++                int s = held[u];
++                if (s >= 0 && store.io.req[s].state == P4_IN_FLIGHT)
++                    continue;
++                int j = n++;
++                uint64_t stamp = s < 0 ? 0 : store.io.req[s].done;
++                while (j && held[order[j - 1]] >= 0 && store.io.req[held[order[j - 1]]].done > stamp) {
++                    order[j] = order[j - 1];
++                    j--;
++                }
++                order[j] = u;
++            }
++        for (int j = 0; j < n; j++) {
++            int u = order[j], s = held[u], e = ids[u];
++            if (s >= 0)
++                dm_bind(l, u, e, s);
++            for (int k = 0; k < 2; k++) {
++                batch[2 * pairs + k] = jobs[2 + 2 * u + k];
++                if (binding[u] >= 0)
++                    batch[2 * pairs + k].m = &view[u][k];
++            }
++            if (ov)
++                set_pair(pairs, binding[u] >= 0 ? &view[u][2] : l->e_down + e,
++                         W.e_o + (size_t)uo[u] * 2048, W.ffk + uo[u]);
++            pairs++;
++            left--;
++            sent[u] = 1;
++        }
++        if (pairs) {
++            bytes += ov ? ready_run(batch, 2 * pairs, 0, N) : run_mm(batch, 2 * pairs);
++            pairs = 0;
++            if (left)
++                p4_harvest(&store.io, 0);
++        } else {
++            p4_harvest(&store.io, 1);
++        }
++    }
++    return bytes;
++}
++static void p4_after_mix(int count) {
++    for (int u = 0; u < count; u++)
++        if (held[u] >= 0)
++            p4_release(&store, held[u]);
++
++}
+diff --git a/nord/ready.h b/nord/ready.h
+new file mode 100644
+index 0000000..28f1a83
+--- /dev/null
++++ b/nord/ready.h
+@@ -0,0 +1,79 @@
++// One pool dispatch. Gate/up tasks precede down tickets. The last producer
++// for each pair owns the activation and publishes a whole down job.
++#include <stdatomic.h>
++typedef struct {
++    _Atomic int remaining;
++    ActBuf *buf;
++    Act *act;
++    const Mat *down;
++    float *out;
++} ReadyPair;
++typedef struct {
++    MMJ *jobs;
++    int nj,io_count,units,rows,blocks;
++    _Atomic int next;
++    _Atomic int finished[DM_MAX+1];
++    ReadyPair pairs[DM_MAX+1];
++} ReadyBatch;
++static ReadyBatch rb;
++static Act ready_act[DM_MAX+1];
++static void ready_unit(void *opaque,int task,int tid){
++    ReadyBatch *b=opaque;
++    if(task>=b->units){
++        int ticket=task-b->units;
++        int i;
++        while(!(i=atomic_load_explicit(&b->finished[ticket/b->blocks],memory_order_acquire)))
++            __asm__ volatile("yield");
++        ReadyPair *p=b->pairs+i-1;
++        int lo=ticket%b->blocks*b->rows;
++        int hi=lo+b->rows;
++        if(hi>p->down->M)hi=p->down->M;
++        mat_mul_rows(p->down,p->act,p->out,p->down->M,1.0f,lo,hi);
++        return;
++    }
++    int k=0;
++    while(k+1<b->nj && b->jobs[k+1].u0<=task)k++;
++    MMJ *j=b->jobs+k;
++    int lo=(task-j->u0)*j->rpu,hi=lo+j->rpu;
++    mat_mul_rows(j->m,j->x,j->y,j->ldy,j->scale,lo,hi>j->m->M?j->m->M:hi);
++    ReadyPair *p=b->pairs+k/2;
++    if(atomic_fetch_sub_explicit(&p->remaining,1,memory_order_acq_rel)!=1)return;
++    MMJ *g=b->jobs+(k&~1);
++    int n=g->x->N,width=g->ldy;
++    swiglu_rows(g->y,g[1].y,n*width);
++    quant_rows_b(p->buf,mat_act_type(p->down),g->y,width,n,width,p->act);
++    int i=atomic_fetch_add_explicit(&b->next,1,memory_order_relaxed);
++    atomic_store_explicit(&b->finished[i],k/2+1,memory_order_release);
++}
++static void set_pair(int k,const Mat *down,float *out,ActBuf *buf){
++    ReadyPair *p=rb.pairs+k;
++    p->act=ready_act+k;p->buf=buf;p->down=down;p->out=out;
++}
++static double ready_run(MMJ *jobs,int nj,int n,int N){
++    rb.jobs=jobs;rb.nj=nj;rb.io_count=n;
++    rb.rows=N==1?256:128;
++    rb.blocks=(rb.pairs[0].down->M+rb.rows-1)/rb.rows;
++    atomic_store(&rb.next,0);
++    int u=0;
++    double bytes=0;
++    for(int k=0;k<nj;k+=2){
++        int start=u;
++        for(int t=k;t<k+2;t++){
++            MMJ *j=jobs+t;
++            int rows=32768/(mat_bytes(j->m)/j->m->M);
++            rows=rows<4?4:rows&~3;
++            int cap=(j->m->M/(2*pool_nthreads())+3)&~3;
++            if(cap>=4 && rows>cap)rows=cap;
++            j->u0=u;j->rpu=rows;
++            u+=(j->m->M+rows-1)/rows;
++            bytes+=mat_bytes(j->m);
++        }
++        atomic_store(&rb.pairs[k/2].remaining,u-start);
++        atomic_store(&rb.finished[k/2],0);
++        prof_bytes[P_MOE_DOWN]+=mat_bytes(rb.pairs[k/2].down);
++    }
++    rb.units=u;
++    pool_run(ready_unit,&rb,n+u+nj/2*rb.blocks);
++    if(atomic_load(&rb.next)!=nj/2)abort();
++    return bytes;
++}
