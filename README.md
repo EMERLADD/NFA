@@ -1,4 +1,4 @@
-# NFA for Android · No-Flash-Amnesia
+# NFA's For Android · No-Flash-Amnesia
 
 Profile-driven Flash-MoE inference and long-context experiments for ARM64 Android.
 
