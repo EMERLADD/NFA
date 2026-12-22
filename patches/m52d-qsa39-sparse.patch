@@ -1,0 +1,244 @@
+diff -ruN ../b1/build/nord/draft.c build/nord/draft.c
+--- ../b1/build/nord/draft.c	2026-12-22 00:13:38.456158832 +0800
++++ build/nord/draft.c	2026-12-22 19:54:54.513346585 +0800
+@@ -53,10 +53,17 @@
+ }
+ void begin52(int ring) {
+     probe52=(Probe52){.kv=probe52.kv,.x=probe52.x,.ring=ring};
++    reset52d();
+ }
+ void end52(const char *how,double decode) {
+     if (!flag52("NFA_M52_PROBE",0) && !probe52.x) return;
+     Probe52 t=probe52;
++    fprintf(stderr,"B4 {\"sink\":%d,\"recent\":%d,\"sparse_rows\":%d,"
++            "\"attempts\":%d,\"first_n\":%d,\"first_ok\":%d,\"pauses\":%d,\"probes\":%d,"
++            "\"queries\":%d,\"fallback\":%d,\"sig\":[%d,%d,%d],"
++            "\"capture_pre\":%.9f,\"capture\":%.9f,\"merge\":%.9f}\n",
++            t.sink,t.recent,t.sparse_rows,t.attempts,t.first_n,t.first_ok,t.pauses,t.probes,
++            t.queries,t.fallback,t.sig[0],t.sig[1],t.sig[2],t.capture[0],t.capture[1],t.merge);
+     fprintf(stderr,"B1 {\"how\":\"%s\",\"ring\":%d,\"kv\":%d,\"x\":%d,"
+             "\"rows_pre\":%d,\"rows_post\":%d,\"checked\":%d,\"failed\":%d,"
+             "\"restored\":%d,\"retry\":%d,\"paused\":%d,\"slots\":%d,"
+@@ -140,6 +147,7 @@
+     if (K <= 0) return 0;
+     extern int retry47;
+     if(retry47 && P-x->mv>=12) mt_catchup(x,ctx,P);
++    probe52.query=P;
+     probe52.drafting=1;
+     double t0 = now_sec(); float pm = 1; int tok = -1, nlast = 1;
+     // catch the MTP KV up: position p pairs token ctx[p] with the target row of p-1
+diff -ruN ../b1/build/nord/forward.c build/nord/forward.c
+--- ../b1/build/nord/forward.c	2026-12-22 00:13:38.460158832 +0800
++++ build/nord/forward.c	2026-12-22 19:54:54.513346585 +0800
+@@ -902,6 +902,7 @@
+ }
+ 
+ typedef struct { const Model *m; const State *st; int ai, N, pos0; const int *cells, *ncell; int cstride; } AttCtx;   // cells: QSA lists (NULL = dense)
++#include "m52d.h"
+ static void attn_unit(void *vc, int u, int tid) {
+     (void)tid; AttCtx *c = vc; const Model *m = c->m; const State *st = c->st;
+     const int H = m->n_head, D = m->head_dim, HKV = m->n_head_kv, t = u / H, h = u % H, kvh = h / (H / HKV);
+@@ -982,6 +983,8 @@
+     if (kv_only) return;
+     AttCtx ac = { m, st, ai, N, st->n_past, NULL, NULL, 0 };
+     if (st->ik && L->iq_w) { int *cells, *ncell, cs; if (qsa_select(m, L, st, ai, N, x, &cells, &ncell, &cs)) { ac.cells = cells; ac.ncell = ncell; ac.cstride = cs; } }
++    if (il==39 && probe52.sink) capture52d(&ac);
++    if (probe52.drafting && il==m->n_layer) table52d(&ac);
+     double scan52=probe52.drafting ? now_sec() : 0;
+     pool_run(attn_unit, &ac, N * H);
+     if(probe52.drafting) probe52.scan+=now_sec()-scan52;
+diff -ruN ../b1/build/nord/m52d.h build/nord/m52d.h
+--- ../b1/build/nord/m52d.h	1970-01-01 08:00:00.000000000 +0800
++++ build/nord/m52d.h	2026-12-22 19:54:54.453346585 +0800
+@@ -0,0 +1,135 @@
++// Single serve producer. Only the expanded tables are read by pool workers.
++enum { BLOCKS52=512, TOP52=4*BLOCKS52 };
++typedef struct {
++    uint64_t epoch;
++    int pos;
++    uint16_t valid, block[BLOCKS52];
++} Selection52;
++static struct {
++    uint64_t epoch;
++    int start, count;
++    Selection52 stage[NORD_MAXV], committed[NORD_MAXV];
++} cache52;
++
++static int length52(const char *name,int def) {
++    const char *s=getenv(name);
++    if (!s) return def;
++    char *end;
++    long v=strtol(s,&end,10);
++    return !*end && v>0 && v<=65568 ? (int)v : 0;
++}
++void reset52d(void) {
++    static size_t request;
++    const char *seq=getenv("NFA_M52D_SEQUENCE");
++    int enabled=flag52("NFA_M52D",0);
++    if (seq) enabled=enabled && request<strlen(seq) && seq[request]=='B';
++    request++;
++    int s=length52("NFA_M52D_SINK",64), r=length52("NFA_M52D_RECENT",256);
++    probe52.sink=enabled && s && r ? s : 0;
++    probe52.recent=probe52.sink ? r : 0;
++    cache52.epoch++;
++    cache52.count=0;
++    for (int i=0;i<NORD_MAXV;i++)
++        cache52.stage[i].valid=cache52.committed[i].valid=0;
++}
++static void capture52d(const AttCtx *c) {
++    double t0=now_sec();
++    int skip=c->N>NORD_MAXV ? c->N-NORD_MAXV : 0;
++    cache52.start=c->pos0+skip;
++    cache52.count=c->N-skip;
++    for (int t=skip;t<c->N;t++) {
++        Selection52 *x=&cache52.stage[t-skip];
++        x->valid=0;
++        int pos=c->pos0+t, tail=(pos+1)%4;
++        if (c->ai!=9 || c->m->n_layer!=40 || c->m->qsa!=4 || c->m->idx_topk!=TOP52 ||
++            !c->cells || !c->ncell || pos<2051 || pos>=c->st->max_ctx ||
++            c->cstride!=TOP52+4 || c->ncell[t]!=TOP52+tail) continue;
++        const int *p=c->cells+(size_t)t*c->cstride;
++        int prev=-1;
++        for (int j=0;j<BLOCKS52;j++,p+=4) {
++            int a=p[0];
++            if (a<=prev || (a&3) || a>pos-3 || a/4>UINT16_MAX ||
++                p[1]!=a+1 || p[2]!=a+2 || p[3]!=a+3) goto invalid;
++            x->block[j]=a/4;
++            prev=a;
++        }
++        for (int j=0;j<tail;j++) if (p[j]!=pos+1-tail+j) goto invalid;
++        x->epoch=cache52.epoch;
++        x->pos=pos;
++        x->valid=1;
++invalid: ;
++    }
++    probe52.capture[probe52.post]+=now_sec()-t0;
++}
++
++// Called only after forward (and spec_commit for a speculative batch).
++void publish52d(int start,int n,int accepted,int past) {
++    if (!probe52.sink) return;
++    double t0=now_sec();
++    int skip=n>NORD_MAXV ? n-NORD_MAXV : 0;
++    if (start<0 || accepted<=skip || accepted>n || start+accepted!=past ||
++        cache52.start!=start+skip || cache52.count!=n-skip) {
++        for (int i=0;i<NORD_MAXV;i++) cache52.committed[i].valid=0;
++    } else {
++        for (int i=skip;i<accepted;i++)
++            cache52.committed[(start+i)%NORD_MAXV]=cache52.stage[i-skip];
++    }
++    for (int i=0;i<cache52.count;i++) cache52.stage[i].valid=0;
++    cache52.count=0;
++    probe52.capture[probe52.post]+=now_sec()-t0;
++}
++
++static int merge52d(int *dst,int p,int P) {
++    int s=probe52.sink, lo=p+1-probe52.recent;
++    if (P<1 || p<1 || p-P>=NORD_MAXV || lo<=s) return -1;
++    int r=(p<P?p:P)-1;
++    const Selection52 *x=&cache52.committed[r%NORD_MAXV];
++    if (!x->valid || x->epoch!=cache52.epoch || x->pos!=r) return -1;
++    int n=0,prev=-1,hit[3]={0};
++    for (int j=0;j<s;j++) dst[n++]=j;
++    for (int j=0;j<BLOCKS52;j++) {
++        int a=4*x->block[j];
++        if (a<=prev || a+3>r) return -1;
++        prev=a;
++        hit[0]|=a==1023/4*4;
++        hit[1]|=a==15936/4*4;
++        hit[2]|=a==29994/4*4;
++        for (int k=a;k<a+4 && k<lo;k++) if (k>=s) dst[n++]=k;
++    }
++    for (int j=lo;j<=p;j++) dst[n++]=j;
++    if (n==p+1) return -1;
++    for (int j=0;j<3;j++) probe52.sig[j]+=hit[j];
++    return n;
++}
++static void table52d(AttCtx *c) {
++    static int counts[NORD_MAXT], *indices;
++    static size_t capacity;
++    int width=probe52.sink+TOP52+probe52.recent;
++    int P=probe52.anchor;
++    probe52.queries+=c->N;
++    if (!probe52.sink) return;
++    double t0=now_sec();
++    int used=0;
++    size_t needed=(size_t)c->N*width;
++    if (c->cells || c->N<1 || c->N>NORD_MAXT || c->pos0<0 || c->pos0>c->st->max_ctx-c->N ||
++        P!=probe52.query || P<1 || P>=c->st->max_ctx) goto done;
++    if (needed>capacity) {
++        int *tmp=realloc(indices,needed*sizeof(int));
++        if (!tmp) goto done;
++        indices=tmp;
++        capacity=needed;
++    }
++    for (int t=0;t<c->N;t++) {
++        counts[t]=merge52d(indices+(size_t)t*width,c->pos0+t,P);
++        used+=counts[t]>0;
++    }
++    if (used) {
++        c->cells=indices;
++        c->ncell=counts;
++        c->cstride=width;
++    }
++done:
++    probe52.sparse_rows+=used;
++    probe52.fallback+=c->N-used;
++    probe52.merge+=now_sec()-t0;
++}
+diff -ruN ../b1/build/nord/main.c build/nord/main.c
+--- ../b1/build/nord/main.c	2026-12-22 00:13:38.456158832 +0800
++++ build/nord/main.c	2026-12-22 19:54:54.513346585 +0800
+@@ -346,6 +346,7 @@
+                 if (Ap > i && Ap < i + b) b = Ap - i;
+                 if (st->n_past < kv_clean) kv_clean = st->n_past;
+                 forward(&m, st, in + i, b, i + b >= n ? logits : NULL, false);   // logits of the last chunk only
++                publish52d(i,b,b,st->n_past);
+                 if (dm) dm->observe(dm, in + i, st->h_out, i, b);
+                 i += b;
+             }
+@@ -365,6 +366,7 @@
+                   if (poll(&pf, 1, 0) > 0 && (!fgets(cl, sizeof cl, stdin) || cl[0] == 'X')) break; }
+                 int draft[NORD_MAXT], nd = 0;
+                 if (K > 0) nd = dn->draft(dn, ctxt, len, K, draft);
++                probe52.anchor=st->n_past;
+                 int attempt=0;
+                 if (!nd && dm && mk>0) {
+                     int left=max-ngot;
+@@ -395,6 +397,9 @@
+                 }
+                 drafted += nd;
+                 if(attempt) {
++                    probe52.attempts++;
++                    probe52.probes+=probe;
++                    if(nd) { probe52.first_n++; probe52.first_ok+=(draft[0]==winners[0]); }
+                     if(probe) { if(a==1) pause=12; probe=0; }
+                     else {
+                         saved+=a-1;
+@@ -404,8 +409,10 @@
+                         }
+                     }
+                 }
++                if (attempt && pause) probe52.pauses++;
+                 if (dm) dm->observe(dm, ctxt + P0, st->h_out, P0, a);
+                 if (nd) spec_commit(&m, st, a);
++                publish52d(P0,nd+1,a,st->n_past);
+                 probe52.verify+=now_sec()-tv52;
+                 printf("T"); for (int i = len - a; i < len; i++) printf(" %d", ctxt[i]); printf("\n"); fflush(stdout);
+             }
+diff -ruN ../b1/build/nord/probe.h build/nord/probe.h
+--- ../b1/build/nord/probe.h	2026-12-22 00:13:38.452158832 +0800
++++ build/nord/probe.h	2026-12-22 19:54:54.513346585 +0800
+@@ -1,7 +1,12 @@
+ #pragma once
+ #include <stdlib.h>
+ #include <string.h>
++void reset52d(void);
++void publish52d(int start,int n,int accepted,int past);
+ typedef struct {
++    int sink,recent,anchor,query,queries,sparse_rows,fallback,sig[3];
++    int attempts,first_n,first_ok,pauses,probes;
++    double capture[2],merge;
+     int kv,x,ring,post,drafting,rows[2],checked,failed,restored,retry,paused,slots;
+     double catchup[2],draft,scan,verify,retry_time;
+ } Probe52;

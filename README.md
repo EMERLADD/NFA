@@ -2,7 +2,10 @@
 
 Profile-driven Flash-MoE inference and long-context experiments for ARM64 Android.
 
-**12 GB · Dimensity 9300+ · Qwen4-35B-A3B NVQ2 · 每 token 完整选用 8 个专家。** 32K FP16 KV 候选在同一进程完成四阶续写。末轮 32,416 输入 + 119 输出，头、中、尾代码检索 **12/12**，解码 **5.827 token/s**，最低可用 **3,660.46 MiB（约 3.57 GiB）**，进程 **VmSwap = 0**。
+**12 GB · Dimensity 9300+ · Qwen4-35B-A3B NVQ2 · 每 token 完整选用 8 个专家。**
+- **32K 线上无损 FP16（B2 + M5.2d）**：32,416 输入 + 119 输出，头/中/尾代码检索 **12/12**，最低可用 **3,660.46 MiB**，**VmSwap = 0**；接入 `M5.2d`（QSA39 + Sink64 + Recent256）后，32K 配对解码从 **4.830 → 5.334 token/s（+10.43%）**，扫描耗时降 **92.65%**，零接受率损失。
+- **64K 全精度 FP16 实机跑通（B5）**：单进程完成 `48K → 65,408 → 65,535 + 1` 完整 **65,536** 上下文验证，1K / 32K / 60K 三段远距检索 **12/12**（105/105 ID 一致），`M5.2d` 扫描仅占解码 **1.12%**，六段 `MLOCK_ONFAULT` 全锁页且 **VmSwap = 0**；全程最低可用 **2,855.15 MiB**（低于 3,000 MiB 放行红线 144.85 MiB，已启动 **M5.3 历史 INT8 KV**，原型预计再省 **595.62 MiB** 后再推 64K 线上）。
+- **ARMv9 I8MM (`SMMLA`) 探索（Route C）**：单算子全形状 `memcmp == 0` 逐位一致（`IQ4X4 +45%~47%`、`Q4X4 +51%~52%`、`NVQ2 N=8 +70%~72%`）；天玑 9300+ 实机 384 token 逐位零误差，实证冷预填主要受 UFS 读盘与温控约束（`2048/4536 +3.2%~3.5%`，长 live 追加扣热暂停 **+13.05%**）。
 
 这里的“无损”指保留既定 NVQ2 权重、路由数和 FP16 KV 精度，以单步参考、逐 ID 和逐字节对照验证计算。B1 双路径检查 8,205 行 KV 全部通过，三模式各 440 个输出 ID 一致。真机最远 32,535 个位置，32,768 端点由合成单测覆盖。有限样本无法证明任意输入、硬件及编译器上的数学等价，也不能据此推断与未量化模型等价。
 
@@ -18,12 +21,15 @@ Profile-driven Flash-MoE inference and long-context experiments for ARM64 Androi
 |动态零首猜暂停|10 轮累计额外接受少于 5 个，暂停草稿 12 步。探测首猜未中则再暂停。|
 |M5.2a 环形 QSA|仅把原始索引缩到 32 行，保留池化历史和绝对位置。32K 节省 79.92 MiB。|
 |M5.2b KV-only|无输出的 MTP 追赶只生成必要 KV。7,817 输入续写的首字后追赶 8.916 → 0.588 s（−93.4%），解码 3.869 → 5.968 token/s（+54.2%）。该次整轮反而多用 17.15 s。|
+|M5.2d QSA39 稀疏草稿|普通 MTP 草稿仅看 `Sink64 + Recent256 + 主干末层 QSA39` 选块，零额外建表开销（0.65 ms）。32K ABBA 扫描降 **92.65%**，验证批次 **28 → 28（零增加）**，解码 **+10.43%**；64K 扫描仅占 **1.12%**，Dense 回退为 **0**。|
+|64K 边界与内存护栏（B5）|`--ctx 65568`（对外承诺 65,536）、前后向严格越界拒绝、`p4 >32K → 0 槽` 与 `NFA_PS_MAX_POS=16384` 快照上限。12 GB 实机跑通 65,535 + 1 与 12/12 三段检索，VmSwap = 0。|
+|Route C · I8MM (`SMMLA`)|`IQ4X4/Q4X4` 与 `NVQ2 (N≥4)` 寄存器内重排走 `SMMLA` + 长 live 追加恢复并行预读（`NFA_LIVE_PAR_MIN`）。全形状 `memcmp == 0`，以独立开关合入候选补丁 [route-c-i8mm.patch](patches/route-c-i8mm.patch)。|
 
 ## Cross-SoC & Cross-Model Validation
 
 |SoC|Model|配置|实测位置|检索|解码 token/s|最低可用 MiB|
 |---|---|---|---:|---:|---:|---:|
-|Dimensity 9300+|Qwen4-35B-A3B NVQ2|[B2](profiles/dimensity-9300-qwen4-35b/README.md)|32,535|12/12|5.827|3,660.46|
+|Dimensity 9300+|Qwen4-35B-A3B NVQ2|[B2 (32K) / B5 (64K)](profiles/dimensity-9300-qwen4-35b/README.md)|32,535 / 65,536|12/12|5.827 (32K) / 3.900 (64K 控频)|3,660.46 / 2,855.15|
 |Snapdragon 778G|MiniCPM5-15B-A2.5B Q3|[实机验证](profiles/snapdragon-778g-minicpm5-15b/README.md)|96 tok ABBA|100% SHA 一致|6.987 (`mmap`) / 3.959 (`QD64+R`, 单独 `R +6.41%`)|3,596|
 
 [Snapdragon 778G + MiniCPM5-15B-A2.5B](profiles/snapdragon-778g-minicpm5-15b/README.md) 已完成跨芯片/跨模型实测：174,184 次 Linux Kernel AIO QD64 请求全部完成、0 同步补读、VmSwap=0、384 个输出位置逐 token 一致；其中**层内就绪计算 R 单独带来 +6.41% 提速（3.852 → 4.099 token/s）**，但因 15B 模型较小、系统页缓存命中高，36 槽 `O_DIRECT` 绕开页缓存导致读盘放大 3.84 倍，验证了 NFA 必须按设备/模型 Profile 选择 `mmap` 或 `AIO QD64`。[通用模板](profiles/generic-android/profile.env) 定义容量、槽数、绑核和监管阈值。当前开箱即用的构建补丁对应 nord52 + Qwen4 NVQ2，其他模型可复用相同的调度思路并接入各自后端。
@@ -47,7 +53,8 @@ python3 tools/profile.py profiles/dimensity-9300-qwen4-35b/profile.env
 
 - **Mali-G720 Vulkan 预填**。矩阵误差很小，五组完整输出全部分叉。同频目标下 512 和 2,048 输入的首字耗时分别增加 16.70% 和 25.17%。保留 CPU。
 - **M5.2c 固定滑窗**。保留最早 64 和最近 2,048 行使扫描减少 94.18%，主干验证由 28 批增至 58 批，吞吐下降 10.04%。稠密草稿胜出。
-- **INT8 KV**。本次 FP16 容量已过关，最低可用量比硬停线高 960.46 MiB。继续保留 FP16，避免新增量化误差。
+- **INT8 KV 与 64K 内存红线**。32K 下 FP16 最低可用 3,660.46 MiB，继续保留纯 FP16；64K 全精度 FP16 已跑通 65,536 与 12/12 检索，但最低可用探至 **2,855.15 MiB**（距 3,000 MiB 放行线差 144.85 MiB），因此暂缓直推线上，先推进 **M5.3（近期 4K 保 FP16、历史压 INT8 KV，原型预计省 595.62 MiB）**。
+- **ARMv9 I8MM (`SMMLA`) 实机取舍**。单核纯算子提速 +45%～72%，但天玑 9300+ 冷预填瓶颈在 UFS 读盘与 69°C 温控（4,536 输入读盘 143 GiB，净提速 +3.49%），解码 `N ≤ 11` 切 `SMMLA` 反而小幅掉速。保留为可开关候选补丁，后续仅建议对大批量预填（`N ≥ 16`）和长 live 追加启用。
 - **Android 15 与 seccomp**。[Android 应用过滤策略](https://security.googleblog.com/2023/06/learnings-from-kctf-vrps-42-linux.html)限制 io_uring。目标执行环境实测传统 Linux AIO 可用，QD64 首次轮询仍有在途请求。不同进程域和文件系统要各自验证。
 
 ## 运行、回滚与电源

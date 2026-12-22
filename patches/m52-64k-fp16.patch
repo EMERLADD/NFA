@@ -1,0 +1,431 @@
+Only in build/nord: budget.h
+diff -ru ../b4/build/nord/draft.c build/nord/draft.c
+--- ../b4/build/nord/draft.c	2026-12-22 19:54:54.513346585 +0800
++++ build/nord/draft.c	2026-12-22 23:55:12.265341085 +0800
+@@ -7,7 +7,7 @@
+ 
+ // ---------------- prompt lookup (n-gram) ----------------
+ typedef struct { int maxng, ngmin; } NG;
+-static void ng_observe(Drafter *d, const int *t, const float *h, int p, int n) { (void)d; (void)t; (void)h; (void)p; (void)n; }
++static int ng_observe(Drafter *d, const int *t, const float *h, int p, int n) { (void)d; (void)t; (void)h; (void)p; (void)n; return 0; }
+ static int ng_draft(Drafter *d, const int *ctx, int len, int K, int *out) {
+     NG *g = d->self; int nd = 0;
+     for (int n = g->maxng; n >= g->ngmin && K > 0 && !nd; n--) {
+@@ -78,14 +78,13 @@
+     for(size_t i=0;i<n;i++) if(p[i]!=fill) return 0;
+     return 1;
+ }
+-static void catch52(MT *x,const int *tok,const float *h,int n,int p) {
++static int catch52(MT *x,const int *tok,const float *h,int n,int p) {
+     State *ms=x->ms;
+     probe52.rows[probe52.post]+=n;
+     if(!probe52.x) {
+-        mtp_forward(x->m,ms,tok,h,n,p,NULL,0,NULL);
+-        return;
++        return mtp_forward(x->m,ms,tok,h,n,p,NULL,0,NULL)==MTP_BOUNDS ? -1 : 0;
+     }
+-    if(n<1 || n>NORD_MAXT || p<0 || p>ms->max_ctx-n) abort();
++    if(n<1 || n>NORD_MAXT || p<0 || p>ms->max_ctx-n) return -1;
+     // Two independent one-layer KV buffers with one guard row at each end.
+     // Real history supplies the byte reference, including the preceding row.
+     size_t row=(size_t)x->m->n_head_kv*x->m->head_dim*2;
+@@ -107,7 +106,7 @@
+         }
+         tmp.kc=(uint16_t*)dst[0]; tmp.vc=(uint16_t*)dst[1];
+         probe52.kv=v;
+-        mtp_forward(x->m,&tmp,tok,h,n,p,NULL,0,NULL);
++        if (mtp_forward(x->m,&tmp,tok,h,n,p,NULL,0,NULL)==MTP_BOUNDS) { probe52.kv=kv; free(buf); return -1; }
+         bad|=tmp.n_past!=ms->n_past || x->mv!=mv;
+         for(int j=0;j<2;j++) {
+             bad|=!guard52(dst[j]-row,row,0xd3) || !guard52(dst[j]+hist+bytes,row,0x3d);
+@@ -121,12 +120,14 @@
+     probe52.checked+=n;
+     probe52.failed+=bad;
+     free(buf);
++    return 0;
+ }
+ 
+-static void mt_catchup(MT *x, const int *ctx, int np) {   // MTP KV through position np-1 (prefill style: no logits)
++static int mt_catchup(MT *x, const int *ctx, int np) {   // MTP KV through position np-1 (prefill style: no logits)
++    if (np<0 || np>x->max_ctx || x->mv<0) return -1;
+     double start52=now_sec();
+     int mv=x->mv;
+-    for (int p = x->mv; p < np; p += NORD_MAXT) { int n = np - p < NORD_MAXT ? np - p : NORD_MAXT; catch52(x,ctx+p,hrows(x,p,n),n,p); }
++    for (int p = x->mv; p < np; p += NORD_MAXT) { int n = np - p < NORD_MAXT ? np - p : NORD_MAXT; if (catch52(x,ctx+p,hrows(x,p,n),n,p)) return -1; }
+     if (np > x->mv) x->mv = np;
+     if (mv<np) {
+         double dt=now_sec()-start52;
+@@ -134,26 +135,31 @@
+         if (retry47) { probe52.retry++; probe52.retry_time+=dt; }
+         if (probe52.x && x->mv!=np) probe52.failed++;
+     }
++    return 0;
+ }
+-static void mt_observe(Drafter *d, const int *t, const float *h, int p, int n) {
++static int mt_observe(Drafter *d, const int *t, const float *h, int p, int n) {
+     MT *x = d->self;
+     // rows mv-1 .. p+n-1 must fit in the ring: else catch up to p first (every caller passes t = its context + p)
+-    if (p + n - x->mv + 1 > x->R) mt_catchup(x, t - p, p);
++    if (p + n - x->mv + 1 > x->R && mt_catchup(x, t - p, p)) return -1;
+     for (int j = 0; j < n; j++) memcpy(hrow(x, p + j), h + (size_t)j * x->HE, (size_t)x->HE * 4);
+     if (x->last_nd > 0) { float r = (float)(n - 1) / x->last_nd; if (r > 1) r = 1; x->ema += x->a_rate * (r - x->ema); x->last_nd = 0; }
++    return 0;
+ }
+ static int mt_draft(Drafter *d, const int *ctx, int len, int K, int *out) {
+     MT *x = d->self; Model *m = x->m; const int HE = x->HE, P = len - 1;
+     if (K <= 0) return 0;
+     extern int retry47;
+-    if(retry47 && P-x->mv>=12) mt_catchup(x,ctx,P);
++    if (P<0 || P>=x->max_ctx || x->mv>P) return -1;
++    if(retry47 && P-x->mv>=12 && mt_catchup(x,ctx,P)) return -1;
+     probe52.query=P;
+     probe52.drafting=1;
+     double t0 = now_sec(); float pm = 1; int tok = -1, nlast = 1;
+     // catch the MTP KV up: position p pairs token ctx[p] with the target row of p-1
+     for (int p = x->mv; p <= P; p += NORD_MAXT) {
+         int n = P + 1 - p < NORD_MAXT ? P + 1 - p : NORD_MAXT;
+-        tok = mtp_forward(m, x->ms, ctx + p, hrows(x, p, n), n, p, x->hb, p + n > P, &pm); nlast = n; mtp_prof[8]++;
++        tok = mtp_forward(m, x->ms, ctx + p, hrows(x, p, n), n, p, x->hb, p + n > P, &pm);
++        if (tok==MTP_BOUNDS || (p+n>P && tok<0)) { probe52.drafting=0; return -1; }
++        nlast = n; mtp_prof[8]++;
+     }
+     double tc = now_sec(); mtp_prof[5] += tc - t0;
+     if (nlast > 1) memmove(x->hb, x->hb + (size_t)(nlast - 1) * HE, HE * 4);
+@@ -162,7 +168,9 @@
+     if (x->a_rate > 0 && x->ema < x->a_lo) pth = x->a_pth;
+     if (pm >= x->pskip) out[nd++] = tok;
+     for (int i = 1; nd && i < x->chain && i < K && (pth <= 0 || pm >= pth); i++)
+-    { int t = mtp_forward(m, x->ms, &out[nd - 1], x->hb, 1, P + i, x->hb, 1, &pm); out[nd++] = t; mtp_prof[7]++; }
++    { int t = mtp_forward(m, x->ms, &out[nd - 1], x->hb, 1, P + i, x->hb, 1, &pm);
++      if (t<0) { probe52.drafting=0; return -1; }
++      out[nd++] = t; mtp_prof[7]++; }
+     mtp_prof[6] += now_sec() - tc; x->last_nd = nd;
+     probe52.drafting=0;
+     probe52.draft+=now_sec()-t0;
+@@ -215,14 +223,15 @@
+ 
+ void drafter_mtp_set(Drafter *d, int chain, float pth, float pskip) { MT *x = d->self; x->chain = chain; x->pth = pth; x->pskip = pskip; }
+ // run the MTP over the prompt now (part of prefill), so the first draft has no catch-up to do
+-void drafter_mtp_prefill(Drafter *d, const int *ctx, int np) {
++int drafter_mtp_prefill(Drafter *d, const int *ctx, int np) {
+     MT *x = d->self;
+-    mt_catchup(x, ctx, np); x->mv = np;
++    if (mt_catchup(x, ctx, np)) return -1;
++    x->mv = np; return 0;
+ }
+ 
+ // ---------------- chain ----------------
+ typedef struct { Drafter *a, *b; } CH;
+-static void ch_observe(Drafter *d, const int *t, const float *h, int p, int n) { CH *c = d->self; c->a->observe(c->a, t, h, p, n); c->b->observe(c->b, t, h, p, n); }
++static int ch_observe(Drafter *d, const int *t, const float *h, int p, int n) { CH *c = d->self; return c->a->observe(c->a, t, h, p, n) || c->b->observe(c->b, t, h, p, n); }
+ static int ch_draft(Drafter *d, const int *ctx, int len, int K, int *out) {
+     CH *c = d->self; int nd = c->a->draft(c->a, ctx, len, K, out);
+     return nd ? nd : c->b->draft(c->b, ctx, len, K, out);
+diff -ru ../b4/build/nord/draft.h build/nord/draft.h
+--- ../b4/build/nord/draft.h	2026-12-19 14:26:01.000000000 +0800
++++ build/nord/draft.h	2026-12-22 23:54:28.529341101 +0800
+@@ -7,7 +7,7 @@
+ typedef struct Drafter Drafter;
+ struct Drafter {
+     // target committed positions pos0..pos0+n-1 (tokens[i] at pos0+i) with final hidden rows h[i]
+-    void (*observe)(Drafter *d, const int *tokens, const float *h, int pos0, int n);
++    int (*observe)(Drafter *d, const int *tokens, const float *h, int pos0, int n);
+     // ctx[0..len) is the context; ctx[len-1] is the newest token (not yet run through the target).
+     // Write up to K draft tokens that follow it; return how many.
+     int  (*draft)(Drafter *d, const int *ctx, int len, int K, int *out);
+@@ -25,7 +25,7 @@
+ void drafter_mtp_free(Drafter *d);
+ void drafter_mtp_lock_hot(Drafter *d);
+ void drafter_mtp_set(Drafter *d, int chain, float pth, float pskip);
+-void drafter_mtp_prefill(Drafter *d, const int *ctx, int np);
++int drafter_mtp_prefill(Drafter *d, const int *ctx, int np);
+ void drafter_mtp_clear(Drafter *d);   // back to the empty context (serve mode, no shared prefix)
+ void *drafter_mtp_snap_new(Drafter *d, int max_ctx);
+ void *drafter_mtp_save(Drafter *d, void *snap, int max_ctx);   // snapshot MTP KV up to its catch-up position
+diff -ru ../b4/build/nord/forward.c build/nord/forward.c
+--- ../b4/build/nord/forward.c	2026-12-22 19:54:54.513346585 +0800
++++ build/nord/forward.c	2026-12-22 23:54:28.529341101 +0800
+@@ -1358,8 +1358,9 @@
+ 
+ // ------------------------------------------------------------------ forward
+ int forward(Model *m, State *st, const int *tokens, int N, float *logits, bool all_logits) {
++    if (N < 1 || N > NORD_MAXT || (st->spec && N > NORD_MAXV) ||
++        st->n_past < 0 || st->max_ctx < N || st->n_past > st->max_ctx - N) return -1;
+     position52=st->n_past+N;
+-    if (N < 1 || N > MAXT || (st->spec && N > NORD_MAXV) || st->n_past + N > st->max_ctx) return -1;
+     if (warm.cap < 0) nord_warm_init(&warm);
+     struct rusage ru;
+     if (warm.cap && !getrusage(RUSAGE_SELF, &ru)) nord_warm_sample(&warm, ru.ru_majflt);
+@@ -1428,6 +1429,7 @@
+ static float *mtp_logits;
+ double mtp_prof[9];
+ int mtp_forward(Model *m, State *ms, const int *tokens, const float *h, int N, int pos0, float *h_out, int want_logits, float *pmax) {
++    if (N < 1 || N > NORD_MAXT || pos0 < 0 || ms->max_ctx < N || pos0 > ms->max_ctx - N) return MTP_BOUNDS;
+     work_init(m);
+     if (!mtp_logits) mtp_logits = work_alloc((size_t)m->n_draft * 4);
+     const int E = m->n_embd, hc = m->hc, HE = hc * E, il = m->n_layer;
+diff -ru ../b4/build/nord/m52d.h build/nord/m52d.h
+--- ../b4/build/nord/m52d.h	2026-12-22 19:54:54.453346585 +0800
++++ build/nord/m52d.h	2026-12-22 23:55:12.249341085 +0800
+@@ -91,9 +91,9 @@
+         int a=4*x->block[j];
+         if (a<=prev || a+3>r) return -1;
+         prev=a;
+-        hit[0]|=a==1023/4*4;
+-        hit[1]|=a==15936/4*4;
+-        hit[2]|=a==29994/4*4;
++        hit[0]|=a==1024/4*4;
++        hit[1]|=a==32000/4*4;
++        hit[2]|=a==60000/4*4;
+         for (int k=a;k<a+4 && k<lo;k++) if (k>=s) dst[n++]=k;
+     }
+     for (int j=lo;j<=p;j++) dst[n++]=j;
+diff -ru ../b4/build/nord/main.c build/nord/main.c
+--- ../b4/build/nord/main.c	2026-12-22 19:54:54.513346585 +0800
++++ build/nord/main.c	2026-12-22 23:55:12.257341085 +0800
+@@ -10,6 +10,7 @@
+ #include <unistd.h>
+ #include "nord.h"
+ #include "draft.h"
++#include "budget.h"
+ #include "probe.h"
+ #include <math.h>
+ #include <stdio.h>
+@@ -109,6 +110,7 @@
+     if (!mpath) { fprintf(stderr, "need -m\n"); return 1; }
+     Model m; double t0 = now_sec();
+     if (model_load(&m, mpath, true)) return 1;
++    fprintf(stderr,"GGUF rope_dims=%d rope_base=%.9g qsa=%d idx_topk=%d\n",m.rope_dims,m.rope_base,m.qsa,m.idx_topk);
+     fprintf(stderr, "loaded in %.1fs, %d threads\n", now_sec() - t0, nth);
+     init52();
+     State *st = flag52("NFA_M52A_RING",1) ? state_live52(&m,ctx) : state_new(&m,ctx);
+@@ -153,7 +155,7 @@
+             state_reset(&m, st); const int *tk = kt + (size_t)c * nctx;
+             for (int i = 0; i < (int)nctx - 1; i += batch) {
+                 int n = (int)nctx - 1 - i < batch ? (int)nctx - 1 - i : batch, want = i + n > first;
+-                forward(&m, st, tk + i, n, want ? lb : logits, want);
++                if (forward(&m, st, tk + i, n, want ? lb : logits, want)) return 1;
+                 if (!want) continue;
+                 for (int k = 0; k < n; k++) {
+                     int pos = i + k; if (pos < first) continue;
+@@ -181,8 +183,8 @@
+         int refb = getenv("REFB") ? atoi(getenv("REFB")) : 1; if (refb < 1) refb = 1; if (refb > NORD_MAXT) refb = NORD_MAXT;
+         float *lbuf = refb > 1 ? malloc((size_t)refb * V * 4) : NULL;   // REFB=n: score n tokens per forward (batched path)
+         for (int i = 0; i < nref; i++) {
+-            if (refb == 1) forward(&m, st, &rtok[i], 1, logits, false);
+-            else { int k = i % refb; if (!k) { int n = nref - i < refb ? nref - i : refb; forward(&m, st, &rtok[i], n, lbuf, true); }
++            if (refb == 1) { if (forward(&m, st, &rtok[i], 1, logits, false)) return 1; }
++            else { int k = i % refb; if (!k) { int n = nref - i < refb ? nref - i : refb; if (forward(&m, st, &rtok[i], n, lbuf, true)) return 1; }
+                    memcpy(logits, lbuf + (size_t)k * V, (size_t)V * 4); }
+             fread(rl, 4, rv, rf);
+             int a = nord_argmax(logits, V), b = nord_argmax(rl, rv);
+@@ -212,7 +214,7 @@
+                 int b = bs[bi]; state_reset(&m, st);
+                 memset(prof_t, 0, sizeof prof_t); memset(prof_bytes, 0, sizeof prof_bytes); nord_uexp = nord_ffn_calls = 0; { extern double nord_gdn_sub[4]; memset(nord_gdn_sub, 0, sizeof(double) * 4); }
+                 double t = now_sec(); int nf = 0;
+-                for (int i = 0; i + b <= 48; i += b, nf++) forward(&m, st, toks + i, b, logits, b > 1 && b <= NORD_MAXV);
++                for (int i = 0; i + b <= 48; i += b, nf++) if (forward(&m, st, toks + i, b, logits, b > 1 && b <= NORD_MAXV)) return 1;
+                 t = now_sec() - t;
+                 if (r) {
+                     printf("N=%2d: %.1f ms per forward, %.1f ms per token, %.1f distinct experts/layer |", b, 1e3 * t / nf, 1e3 * t / (nf * b), nord_uexp / nord_ffn_calls);
+@@ -259,7 +261,7 @@
+         // So a long context costs its KV once, not twice.
+         int kv_clean = 0;
+         Snap *sn[2] = { &ps, &ss };
+-        int caps[2] = { ctx, SNAPMAX };
++        int caps[2] = { ps_capacity(ctx), SNAPMAX };
+         for (int k = 0; k < 2; k++) sn[k]->cap = caps[k];
+         printf("R %d\n", V); fflush(stdout);
+         while (getline(&line, &linecap, stdin) > 0) {
+@@ -279,9 +281,9 @@
+                 if (bad) { printf("E image could not be loaded\n"); printf("D 0 0 0 0 0\n"); fflush(stdout); len = 0; continue; }
+                 memcpy(nord_img, img_pend, sizeof(NordImg) * ni); nord_nimg = ni;
+             }
+-            if (n > lim) { printf("E context too long (%d > %d tokens)\n", n, lim); printf("D 0 0 0 0 0\n"); fflush(stdout); continue; }
++            max = reply_budget(lim,n,max);
++            if (!max) { printf("E no output budget (input=%d lim=%d)\n", n, lim); printf("D 0 0 0 0 0\n"); fflush(stdout); continue; }
+             char *s = line + off; for (int i = 0; i < n; i++) in[i] = strtol(s, &s, 10);
+-            if (max > lim - n) max = lim - n; if (max < 1) max = 1;
+             begin52(st->ik_ring);
+             int keep = (live && !nocache && len && n > len - 1 && !memcmp(in, ctxt, (size_t)(len - 1) * 4) && img_same(prev_img, prev_nimg, nord_img, nord_nimg, len - 1)) ? len - 1 : 0;
+             {   // drafting config may be changed between requests: DRAFTCFG file "K:mtpk:ngmin:pskip:pth"
+@@ -313,7 +315,7 @@
+             if (!nocache && strcmp(how, "live")) {
+                 if (stop >= 0) { int sp = 0; for (int i = 0; i < n && i < SNAPMAX; i++) if (in[i] == stop) { sp = i + 1 + (i + 1 < n && in[i + 1] == 198); break; }
+                                  As = sp / NORD_MAXV * NORD_MAXV; if (As <= keep || As > SNAPMAX || As >= n) As = -1; }
+-                Ap = (n - 1) / NORD_MAXV * NORD_MAXV; if (Ap < keep || Ap <= 0 || Ap > ctx) Ap = -1;
++                Ap = ps_point(n,keep,ps.cap);
+             }
+             pool_wide = 1;   // prefill + MTP catch-up may use the extra (NORD_PREFILL_CPUS) cores
+             double tp = now_sec(), tsnap = 0;
+@@ -333,7 +335,7 @@
+                         }
+                     }
+                     if (x->nokv) { if (!prompt52(st,i) || !state_copy_nokv(&m,x->st,st)) { x->len=0; continue; } kv_clean = st->n_past; } else state_copy_prefix(&m, x->st, st, 0);
+-                    if (dm) { drafter_mtp_prefill(dm, in, i); x->mt = drafter_mtp_save(dm, x->mt, x->cap); }
++                    if (dm) { if (drafter_mtp_prefill(dm, in, i)) goto invalid_forward; x->mt = drafter_mtp_save(dm, x->mt, x->cap); }
+                     memcpy(x->tok, in, (size_t)i * 4); x->len = i;
+                     x->nimg = 0; for (int g = 0; g < nord_nimg; g++) if (nord_img[g].start < i) x->img[x->nimg++] = nord_img[g];
+                     if (x == &ss && snap_dir && !x->nimg && x->len > 0 &&
+@@ -345,10 +347,12 @@
+                 if (As > i && As < i + b) b = As - i;
+                 if (Ap > i && Ap < i + b) b = Ap - i;
+                 if (st->n_past < kv_clean) kv_clean = st->n_past;
+-                forward(&m, st, in + i, b, i + b >= n ? logits : NULL, false);   // logits of the last chunk only
++                if (forward(&m, st, in + i, b, i + b >= n ? logits : NULL, false)) goto invalid_forward;   // logits of the last chunk only
+                 publish52d(i,b,b,st->n_past);
+-                if (dm) dm->observe(dm, in + i, st->h_out, i, b);
++                if (dm && dm->observe(dm, in + i, st->h_out, i, b)) goto invalid_forward;
+                 i += b;
++                if (i==n || i/512!=(i-b)/512)
++                    fprintf(stderr,"progress %d/%d keep=%d Ap=%d elapsed=%.2f\n",i,n,keep,Ap,now_sec()-tp);
+             }
+             memcpy(ctxt, in, (size_t)n * 4); len = n; memcpy(prev_img, nord_img, sizeof(NordImg) * nord_nimg); prev_nimg = nord_nimg;
+             double tpre = now_sec() - tp;   // target prefill (incl. snapshot copies): the first token is known now
+@@ -357,7 +361,7 @@
+             nfa_decode = sysconf(_SC_PAGESIZE) == 4096;
+             double tx = now_sec(); probe52.post=1;
+             if (ngot<max && tok!=stop) dm_begin(n);
+-            if (dm) drafter_mtp_prefill(dm, in, n);   // MTP catch-up after the first token is out
++            if (dm && drafter_mtp_prefill(dm, in, n)) goto invalid_forward;   // MTP catch-up after the first token is out
+             pool_wide = 0;
+             if (getenv("NORD_SERVE_LOG")) fprintf(stderr, "serve: prompt %d reused %d (%s) prefill %.2fs (snapshots %.3fs), then MTP catch-up %.2fs\n", n, keep, how, tpre, tsnap, now_sec() - tx);
+             double tg = tx;   // decode time includes the MTP catch-up (it would otherwise run at the first draft)
+@@ -380,12 +384,13 @@
+                         }
+                     }
+                 }
++                if (nd < 0) goto invalid_forward;
+                 if (nd > max - ngot) nd = max - ngot;
+                 int vin[NORD_MAXT]; vin[0] = tok; for (int i = 0; i < nd; i++) vin[i + 1] = draft[i];
+                 double tv52=now_sec();
+                 int P0 = len - 1; passes++;
+                 if (st->n_past < kv_clean) kv_clean = st->n_past;
+-                st->spec = nd > 0; forward(&m, st, vin, nd + 1, logits, nd > 0); st->spec = 0;
++                st->spec = nd > 0; if (forward(&m, st, vin, nd + 1, logits, nd > 0)) goto invalid_forward; st->spec = 0;
+                 int a = 0;
+                 int winners[NORD_MAXV];
+                 nord_argmax_rows(logits, V, nd + 1, winners);
+@@ -410,7 +415,7 @@
+                     }
+                 }
+                 if (attempt && pause) probe52.pauses++;
+-                if (dm) dm->observe(dm, ctxt + P0, st->h_out, P0, a);
++                if (dm && dm->observe(dm, ctxt + P0, st->h_out, P0, a)) goto invalid_forward;
+                 if (nd) spec_commit(&m, st, a);
+                 publish52d(P0,nd+1,a,st->n_past);
+                 probe52.verify+=now_sec()-tv52;
+@@ -419,6 +424,15 @@
+             p4_finish();
+             end52(how,now_sec()-tg);
+             printf("D %d %.2f %d %d %d\n", ngot, now_sec() - tg, passes, drafted, accepted); fflush(stdout);
++            continue;
++invalid_forward:
++            p4_finish();
++            pool_wide = nfa_decode = nfa_parallel = retry47 = 0;
++            len = kv_clean = prev_nimg = ps.len = ss.len = 0;
++            state_reset(&m, st);
++            if (dm) drafter_mtp_clear(dm);
++            reset52d();
++            puts("E invalid forward range\nD 0 0 0 0 0"); fflush(stdout);
+         }
+         return 0;
+     }
+@@ -448,11 +462,11 @@
+         double pf0[P_COUNT], pfb0[P_COUNT], gs0[4]; extern double nord_gdn_sub[4], nord_uexp, nord_ffn_calls; double ue0 = nord_uexp, fc0 = nord_ffn_calls; memcpy(pf0, prof_t, sizeof pf0); memcpy(pfb0, prof_bytes, sizeof pfb0); memcpy(gs0, nord_gdn_sub, sizeof gs0);
+         double tp = now_sec();
+         for (int i = 0; i < np; i += batch) {
+-            int n = np - i < batch ? np - i : batch; forward(&m, st, ctxt + i, n, i + n >= np ? logits : NULL, false);
+-            if (dm) dm->observe(dm, ctxt + i, st->h_out, i, n);
++            int n = np - i < batch ? np - i : batch; if (forward(&m, st, ctxt + i, n, i + n >= np ? logits : NULL, false)) return 1;
++            if (dm && dm->observe(dm, ctxt + i, st->h_out, i, n)) return 1;
+         }
+         double tpm = now_sec();
+-        if (dm) drafter_mtp_prefill(dm, ctxt, np);
++        if (dm && drafter_mtp_prefill(dm, ctxt, np)) return 1;
+         tpm = now_sec() - tpm;
+         tp = now_sec() - tp; nord_rl_pause = 0;
+         if (getenv("NORD_PROF")) {   // where prefill time goes (ms per prompt token); mtp = MTP catch-up over the prompt
+@@ -488,11 +502,12 @@
+                 double q1 = now_sec(); pT[0] += q1 - q0;
+                 if (!nd && dm && mtpk > 0) { nd = dm->draft(dm, ctxt, len, mtpk, draft); from_mtp = nd > 0; }
+                 double q2 = now_sec(); pT[1] += q2 - q1; double ps[P_COUNT], psb[P_COUNT]; if (PRF) { memcpy(ps, prof_t, sizeof ps); memcpy(psb, prof_bytes, sizeof psb); memcpy(hcv, nord_hc_sub, sizeof hcv); }
++                if (nd < 0) return 1;
+                 if (nd > ngen - ngot) nd = ngen - ngot;
+                 int in[NORD_MAXT]; in[0] = tok; for (int i = 0; i < nd; i++) in[i + 1] = draft[i];
+                 int P0 = len - 1; passes++; nh[nd + 1]++; if (from_mtp) dsteps += nd;
+                 st->spec = nd > 0;
+-                forward(&m, st, in, nd + 1, logits, nd > 0);
++                if (forward(&m, st, in, nd + 1, logits, nd > 0)) return 1;
+                 st->spec = 0;
+                 double q3 = now_sec(); pT[2] += q3 - q2; if (PRF) { for (int i = 0; i < P_COUNT; i++) { pv[i] += prof_t[i] - ps[i]; pb[i] += prof_bytes[i] - psb[i]; } for (int i = 0; i < 5; i++) hcs0[i] += nord_hc_sub[i] - hcv[i]; }
+                 int a = 0;
+@@ -508,7 +523,7 @@
+                 drafted += nd;
+                 for (int i = 0; i < nd; i++) { depn[i]++; dep[i] += i < a - 1; }
+                 if (from_mtp) { nmtp++; dmtp += nd; accmtp += a - 1; }
+-                if (dm) dm->observe(dm, ctxt + P0, st->h_out, P0, a);
++                if (dm && dm->observe(dm, ctxt + P0, st->h_out, P0, a)) return 1;
+                 if (nd) spec_commit(&m, st, a);
+                 pT[4] += now_sec() - q4;
+             }
+@@ -554,7 +569,7 @@
+         double tp = now_sec();
+         for (int i = 0; i < np; i += batch) {
+             int n = np - i < batch ? np - i : batch;
+-            forward(&m, st, prompt + i, n, logits, false);
++            if (forward(&m, st, prompt + i, n, logits, false)) return 1;
+         }
+         tp = now_sec() - tp;
+         int tok = nord_argmax(logits, V);
+@@ -562,7 +577,7 @@
+         int out[4096], no = 0; out[no++] = tok;
+         double tg = now_sec();
+         for (int i = 0; i < ngen; i++) {
+-            forward(&m, st, &tok, 1, logits, false);
++            if (forward(&m, st, &tok, 1, logits, false)) return 1;
+             tok = nord_argmax(logits, V); out[no++] = tok;
+         }
+         tg = now_sec() - tg;
+diff -ru ../b4/build/nord/model.c build/nord/model.c
+--- ../b4/build/nord/model.c	2026-12-22 00:13:38.440158832 +0800
++++ build/nord/model.c	2026-12-22 23:55:41.801341073 +0800
+@@ -612,7 +612,10 @@
+ #define MLOCK_ONFAULT 1U
+ #endif
+     // MLOCK_ONFAULT keeps unused context pages demand-paged.
+-#define ONFAULT(field) do { if (s->field && s->bytes.field) syscall(__NR_mlock2, s->field, s->bytes.field, MLOCK_ONFAULT); } while (0)
++#define ONFAULT(field) do { if (s->field && s->bytes.field) { \
++    long rc=syscall(__NR_mlock2, s->field, s->bytes.field, MLOCK_ONFAULT); \
++    fprintf(stderr,"MLOCK_ONFAULT %s %zu rc=%ld\n",#field,(size_t)s->bytes.field,rc); \
++} } while (0)
+     ONFAULT(kc); ONFAULT(vc); ONFAULT(ik); ONFAULT(ikp);
+ #undef ONFAULT
+ #endif
+diff -ru ../b4/build/nord/nord.h build/nord/nord.h
+--- ../b4/build/nord/nord.h	2026-12-22 00:13:38.452158832 +0800
++++ build/nord/nord.h	2026-12-22 23:54:28.529341101 +0800
+@@ -192,6 +192,7 @@
+ int  model_load_mtp(Model *m, const char *path, const char *vocab_path);
+ State *mtp_state_new(const Model *m, int max_ctx);
+ // MTP block for N tokens at positions pos0..: pairs (h[t], tokens[t]); writes h_out[t]; returns argmax draft of the last row
++enum { MTP_BOUNDS = -2 };  // -1 is success without logits
+ int  mtp_forward(Model *m, State *ms, const int *tokens, const float *h, int N, int pos0, float *h_out, int want_logits, float *pmax);
+ 
+ // profiling
+diff -ru ../b4/build/nord/p4_dispatch.h build/nord/p4_dispatch.h
+--- ../b4/build/nord/p4_dispatch.h	2026-12-22 00:13:38.456158832 +0800
++++ build/nord/p4_dispatch.h	2026-12-22 23:54:28.529341101 +0800
+@@ -21,7 +21,11 @@
+ }
+ static int position52,limit52;
+ static int ceiling52(int pos,int limit) {
+-    int cap=pos<16384 ? DM_CAP : pos<=24576 ? 512 : 256;
++    int cap=pos<16384 ? DM_CAP : pos<=24576 ? 512 : pos<=32768 ? 256 : 0;
++    if (pos>32768) {
++        const char *v=getenv("NFA_P4_MAX_SLOTS");
++        if (v && *v) cap=limit; // parsed, validated override from dm_begin
++    }
+     return limit<cap ? limit : cap;
+ }
+ static void dm_budget(void) {

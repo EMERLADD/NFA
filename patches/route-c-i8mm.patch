@@ -1,0 +1,333 @@
+diff -ruN ../../m5/b4/build/nord/c1.h build/nord/c1.h
+--- ../../m5/b4/build/nord/c1.h	1970-01-01 08:00:00.000000000 +0800
++++ build/nord/c1.h	2026-12-23 01:36:06.961338775 +0800
+@@ -0,0 +1,11 @@
++#pragma once
++#include <stdlib.h>
++#include <string.h>
++void c1_init(void);
++static inline int c1_parallel(int keep, int n) {
++    if (!keep) return 1;
++    const char *s = getenv("NFA_LIVE_PAR_MIN");
++    char *end;
++    long min = s ? strtol(s, &end, 10) : 64;
++    return (!s || !*end) && min > 0 && n - keep >= min;
++}
+diff -ruN ../../m5/b4/build/nord/kernels.c build/nord/kernels.c
+--- ../../m5/b4/build/nord/kernels.c	2026-12-19 14:27:45.000000000 +0800
++++ build/nord/kernels.c	2026-12-23 01:38:50.749338713 +0800
+@@ -8,9 +8,63 @@
+ #include <arm_neon.h>
+ #endif
+ #include <stdlib.h>
++#include "c1.h"
++#include <stdio.h>
++static int old_nvq, c1_dense, c1_nv;
++#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__linux__)
++#include <sys/auxv.h>
++#include <asm/hwcap.h>
++#define C1_I8MM 1
++typedef struct { int8_t *q; float *d; } Scratch;
++enum { C1_K = 8192 };
++static _Thread_local _Alignas(64) int8_t packed_q[8*C1_K];
++static _Thread_local _Alignas(64) float packed_d[8*C1_K/32];
++static inline Scratch workspace(void) { return (Scratch){packed_q, packed_d}; }
++static Act c1_tail(const Act *x, int n) {
++    Act a = {.N=x->N-n,.type=x->type,.K=x->K};
++    for (int i=0; i<a.N; ++i) {
++        a.q[i]=x->q[n+i];
++        a.d[i]=x->d[n+i];
++    }
++    return a;
++}
++#define INLINE static inline __attribute__((always_inline))
++#define KEEP static __attribute__((noinline))
++
++// A tile holds P token pairs. Each K-block stores consecutive 8-byte halves
++// of the two tokens, followed by the next pair at the same depth.
++static void pairs(const Act *x, int n, int P, int B, Scratch z) {
++    int K = x->K;
++    for (int p = 0; p < P; p++) {
++        int t = n + 2 * p;
++        int8_t *dst = z.q + 16 * p;
++        for (int k = 0; k < K; k += 16) {
++            int8x16_t a = vld1q_s8(x->q[t] + k), b = vld1q_s8(x->q[t + 1] + k);
++            vst1q_s8(dst + 2 * P * k, vcombine_s8(vget_low_s8(a), vget_low_s8(b)));
++            vst1q_s8(dst + 2 * P * k + 16 * P, vcombine_s8(vget_high_s8(a), vget_high_s8(b)));
++        }
++        for (int b = 0; b < K / B; b++) {
++            z.d[2 * (b * P + p)] = x->d[t][b];
++            z.d[2 * (b * P + p) + 1] = x->d[t + 1][b];
++        }
++    }
++}
++
++#endif
++// Only the producer initializes these flags, before publishing any work.
++void c1_init(void) {
++    old_nvq = getenv("NORD_NVQ_OLD") != NULL;
++#if C1_I8MM
++    int hw = !!(getauxval(AT_HWCAP2) & HWCAP2_I8MM);
++    const char *d=getenv("NFA_DENSE_I8MM"), *v=getenv("NFA_NVQB_I8MM");
++    c1_dense = hw && (!d || !strcmp(d,"1"));
++    c1_nv = hw && (!v || !strcmp(v,"1"));
++#endif
++    if (getenv("NFA_M52_PROBE")) fprintf(stderr,"C1 dense=%d nv=%d old=%d\n",c1_dense,c1_nv,old_nvq);
++}
++
+ #include "../nvqb/nvqb_kernel.c"   // nvq2_rows_batch: batched NVQ2 experts (decode once per tile of tokens)
+ 
+-static int nvq_old(void) { static int v = -1; if (v < 0) v = getenv("NORD_NVQ_OLD") != NULL; return v; }
+ int mat_act_type(const Mat *m) {
+     switch (m->fmt) {
+         case NF_F32: return ACT_F32;
+@@ -137,6 +191,90 @@
+ LANE_ALL(mm_q8x4, 0)
+ LANE_ALL(mm_q4x4, 1)
+ LANE_ALL(mm_iq4x4, 2)
++#if C1_I8MM
++INLINE void store2(float *y, int ld, float32x4_t a, float32x4_t b) {
++    vst1q_f32(y, vcombine_f32(vget_low_f32(a), vget_low_f32(b)));
++    vst1q_f32(y + ld, vcombine_f32(vget_high_f32(a), vget_high_f32(b)));
++}
++
++// SMMLA lanes = [t0r0,t0r1,t1r0,t1r1]. Zip the packed nibbles before
++// decoding, so all pairs share four shuffles per 4x32 block.
++INLINE void dense(const Mat *m, Scratch z, float *y, float scale, int P, int iq, int r0, int r1, int ld) {
++    static const int8_t lut[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
++    int nb = m->K / 32;
++    for (int r = r0; r < r1; r += 4) {
++        const uint8_t *g = m->data + r / 4 * m->stride;
++        float32x4_t f[8] = {0};
++        for (int b = 0; b < nb; b++, g += 72) {
++            __builtin_prefetch(g + 432);
++            float32x4_t d = vcvt_f32_f16(vreinterpret_f16_u8(vld1_u8(g)));
++            if (!iq)
++                d = vmulq_n_f32(d, 1.f / 16);
++            int32x4_t a[8] = {0};
++            const int8_t *q = z.q + b * 64 * P;
++#pragma clang loop unroll(full)
++            for (int h = 0; h < 2; h++) {
++                uint32x4_t u = vreinterpretq_u32_u8(vld1q_u8(g + 8 + h * 32));
++                uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(g + 24 + h * 32));
++                uint8x16_t part[] = {vreinterpretq_u8_u32(vzip1q_u32(u, v)),
++                                     vreinterpretq_u8_u32(vzip2q_u32(u, v))};
++#pragma clang loop unroll(full)
++                for (int j = 0; j < 2; j++) {
++                    uint8x16_t w = part[j];
++                    int8x16_t lo = iq ? vqtbl1q_s8(vld1q_s8(lut), vandq_u8(w, vdupq_n_u8(15)))
++                                      : vreinterpretq_s8_u8(vshlq_n_u8(w, 4));
++                    int8x16_t hi = iq ? vqtbl1q_s8(vld1q_s8(lut), vshrq_n_u8(w, 4))
++                                      : vreinterpretq_s8_u8(vandq_u8(w, vdupq_n_u8(240)));
++                    for (int p = 0; p < P; p++) {
++                        int l = 2 * p + j;
++                        a[l] = vmmlaq_s32(a[l], vld1q_s8(q + 16 * (h * P + p)), lo);
++                        a[l] = vmmlaq_s32(a[l], vld1q_s8(q + 16 * ((h + 2) * P + p)), hi);
++                    }
++                }
++            }
++            float32x4_t dl = vcombine_f32(vget_low_f32(d), vget_low_f32(d));
++            float32x4_t dh = vcombine_f32(vget_high_f32(d), vget_high_f32(d));
++            for (int p = 0; p < P; p++) {
++                float32x2_t xd = vld1_f32(z.d + 2 * (b * P + p));
++                float32x4_t s = vcombine_f32(vdup_lane_f32(xd, 0), vdup_lane_f32(xd, 1));
++                f[2 * p] = vfmaq_f32(f[2 * p], vcvtq_f32_s32(a[2 * p]), vmulq_f32(dl, s));
++                f[2 * p + 1] = vfmaq_f32(f[2 * p + 1], vcvtq_f32_s32(a[2 * p + 1]), vmulq_f32(dh, s));
++            }
++        }
++        for (int p = 0; p < P; p++)
++            store2(y + r + 2 * p * ld, ld, vmulq_n_f32(f[2 * p], scale), vmulq_n_f32(f[2 * p + 1], scale));
++    }
++}
++#define TILE(name, p, iq)                                                                                         \
++    KEEP void name(const Mat *m, Scratch z, float *y, float s, int i, int j, int ld) { dense(m, z, y, s, p, iq, i, j, ld); }
++TILE(iq8, 4, 1)
++TILE(iq6, 3, 1)
++TILE(iq4, 2, 1)
++TILE(q8, 4, 0)
++TILE(q6, 3, 0)
++TILE(q4, 2, 0)
++
++
++#undef TILE
++static void run_dense(const Mat *m, const Act *x, float *y, int ld, float scale, int i, int j) {
++    typedef void (*Tile)(const Mat *, Scratch, float *, float, int, int, int);
++    static const Tile table[][3] = {{q4, q6, q8}, {iq4, iq6, iq8}};
++    int n = 0;
++    Scratch z = workspace();
++    while (n + 4 <= x->N) {
++        int p = (x->N - n) / 2;
++        if (p == 5) p = 3;
++        if (p > 4) p = 4;
++        pairs(x, n, p, 32, z);
++        table[m->fmt == NF_IQ4X4][p-2](m, z, y + (size_t)n*ld, scale, i, j, ld);
++        n += 2*p;
++    }
++    if (n < x->N) {
++        Act a = c1_tail(x,n);
++        (m->fmt == NF_IQ4X4 ? mm_iq4x4 : mm_q4x4)(m,&a,y+(size_t)n*ld,ld,scale,i,j);
++    }
++}
++#endif
+ // Q4_1 (row-major nibbles, standard sdot)
+ static void mm_q41x4(const Mat *m, const Act *x, float *y, int ldy, float scale, int r0, int r1) {
+     const int nb = m->K / 32; const uint8x16_t m4 = vdupq_n_u8(15);
+@@ -762,14 +900,21 @@
+ #else
+         case NF_Q8S: mm_q8s_generic(m, x, y, ldy, scale, r0, r1); return;
+ #endif
+-        case NF_NVQ2: if (nvq_old()) mm_nvq2(m, x, y, ldy, scale, r0, r1); else nvq2_rows_batch(m, x, y, ldy, scale, r0, r1); return;
++        case NF_NVQ2: if (old_nvq) mm_nvq2(m, x, y, ldy, scale, r0, r1); else nvq2_rows_batch(m, x, y, ldy, scale, r0, r1); return;
+         case NF_Q4S: case NF_Q4SA: mm_q4s(m, x, y, ldy, scale, r0, r1); return;
+         case NF_Q4T: case NF_Q4TA: mm_q4t(m, x, y, ldy, scale, r0, r1); return;
+         case NF_F32: mm_f32(m, x, y, ldy, scale, r0, r1); return;
+ #if defined(__aarch64__)
+         case NF_Q8X4: mm_q8x4(m, x, y, ldy, scale, r0, r1); return;
++#if C1_I8MM
++        case NF_Q4X4: case NF_IQ4X4:
++            if (c1_dense && x->N >= 4 && m->K <= C1_K) run_dense(m,x,y,ldy,scale,r0,r1);
++            else (m->fmt == NF_Q4X4 ? mm_q4x4 : mm_iq4x4)(m,x,y,ldy,scale,r0,r1);
++            return;
++#else
+         case NF_Q4X4: mm_q4x4(m, x, y, ldy, scale, r0, r1); return;
+         case NF_IQ4X4: mm_iq4x4(m, x, y, ldy, scale, r0, r1); return;
++#endif
+         case NF_Q41X4: mm_q41x4(m, x, y, ldy, scale, r0, r1); return;
+ #else
+         case NF_Q8X4: case NF_Q4X4: case NF_Q41X4: case NF_IQ4X4: mm_x4_generic(m, x, y, ldy, scale, r0, r1); return;
+diff -ruN ../../m5/b4/build/nord/main.c build/nord/main.c
+--- ../../m5/b4/build/nord/main.c	2026-12-22 19:54:54.513346585 +0800
++++ build/nord/main.c	2026-12-23 01:38:50.745338713 +0800
+@@ -9,6 +9,7 @@
+ int retry47;
+ #include <unistd.h>
+ #include "nord.h"
++#include "c1.h"
+ #include "draft.h"
+ #include "probe.h"
+ #include <math.h>
+@@ -44,6 +45,7 @@
+ #include "snap.h"
+ 
+ int main(int argc, char **argv) {
++    c1_init();
+     const char *mpath = NULL, *ref = NULL, *pfile = NULL; int nth = 8, ngen = 0, ctx = 2048, batch = 1; int cpus[64], ncpu = 0;
+     int serve = 0, spec = 0, check = 0, stop = -1, maxng = 4, ngmin = 1, mtpk = 0; float pth = 0, pskip = 0; const char *sweep = NULL; const char *mtpf = NULL, *vocf = NULL;
+     for (int i = 1; i < argc; i++) {
+@@ -295,7 +297,8 @@
+             legacy47=old47 && !strcmp(old47,"1");
+             int pause=0,rounds=0,saved=0,probe=0;
+             retry47=0;
+-            nfa_parallel = !keep;
++            nfa_parallel = c1_parallel(keep,n);
++            if (getenv("NFA_M52_PROBE")) fprintf(stderr,"C1 parallel=%d added=%d\n",nfa_parallel,n-keep);
+             const char *how = keep ? "live" : "none";
+             if (!keep) {   // the longest snapshot that is a prefix of the request (and leaves at least one token to prefill)
+                 state_reset(&m, st); if (dm) drafter_mtp_clear(dm);
+diff -ruN ../../m5/b4/build/nvqb/nvqb_kernel.c build/nvqb/nvqb_kernel.c
+--- ../../m5/b4/build/nvqb/nvqb_kernel.c	2026-12-18 11:03:14.000000000 +0800
++++ build/nvqb/nvqb_kernel.c	2026-12-23 01:38:50.793338713 +0800
+@@ -334,7 +334,7 @@
+ 
+ #endif   // NVQB_SIMD
+ 
+-void nvq2_rows_batch(const Mat *m, const Act *x, float *y, int ldy, float scale, int r0, int r1) {
++static void nvq2_sdot(const Mat *m, const Act *x, float *y, int ldy, float scale, int r0, int r1) {
+     const int N = x->N; int r4 = r0 + ((r1 - r0) & ~3); (void)N;
+     if (!NVQB_SIMD || (r0 & 3)) { for (int r = r0; r < r1; r++) nvqb_row_scalar(m, x, y, ldy, scale, r); return; }
+ #if NVQB_SIMD
+@@ -351,3 +351,94 @@
+ #endif
+     for (int r = r4; r < r1; r++) nvqb_row_scalar(m, x, y, ldy, scale, r);
+ }
++
++#if C1_I8MM
++INLINE float row_scale(const uint8_t *w) {
++    __fp16 d;
++    memcpy(&d, w, 2);
++    return (float)d;
++}
++// NVQ2: two rows, 4 or 8 tokens. Decode distinct books, then zip the two
++// rows at K=8. Apply the two integer multipliers before advancing c.
++INLINE void expert(const Mat *m, Scratch z, float *y, float scale, int r0, int r1, int P, int ld) {
++    int nch = m->K / 64;
++    for (int r = r0; r < r1; r += 2) {
++        const uint8_t *w = m->data + 512 + r * m->stride;
++        float32x4_t f[4] = {0};
++        for (int b = 0; b < nch; b += 4) {
++            int32x4_t sum[4] = {0};
++#pragma clang loop unroll(disable)
++            for (int c = b; c < b + 4; c++) {
++                int8x16_t v[2][4];
++                int sc[2];
++                for (int j = 0; j < 2; j++) {
++                    const uint8_t *row = w + j * m->stride;
++                    uint8_t meta = row[2 + c];
++                    sc[j] = 1 + (meta & 15);
++                    const int8_t *book = (const int8_t *)m->data + 32 * (meta >> 4);
++                    uint8x16_t u = vld1q_u8(row + 2 + nch + 16 * c);
++                    uint8x16_t lo = vandq_u8(u, vdupq_n_u8(15)), hi = vshrq_n_u8(u, 4);
++                    for (int h = 0; h < 2; h++) {
++                        int8x16_t t = vld1q_s8(book + h * 16);
++                        v[j][h] = vqtbl1q_s8(t, lo);
++                        v[j][2 + h] = vqtbl1q_s8(t, hi);
++                    }
++                }
++                int32x4_t a[4] = {0};
++                for (int i = 0; i < 4; i++) {
++                    int8x16_t l = vcombine_s8(vget_low_s8(v[0][i]), vget_low_s8(v[1][i]));
++                    int8x16_t h = vcombine_s8(vget_high_s8(v[0][i]), vget_high_s8(v[1][i]));
++                    for (int p = 0; p < P; p++) {
++                        const int8_t *q = z.q + 16 * ((8 * c + 2 * i) * P + p);
++                        a[p] = vmmlaq_s32(a[p], vld1q_s8(q), l);
++                        a[p] = vmmlaq_s32(a[p], vld1q_s8(q + 16 * P), h);
++                    }
++                }
++                uint64_t mult = (uint64_t)sc[0] | ((uint64_t)sc[1] << 32);
++                int32x4_t s = vreinterpretq_s32_u64(vdupq_n_u64(mult));
++                for (int p = 0; p < P; p++)
++                    sum[p] = vmlaq_s32(sum[p], a[p], s);
++            }
++            for (int p = 0; p < P; p++) {
++                float32x2_t xd = vld1_f32(z.d + 2 * (b / 4 * P + p));
++                float32x4_t s = vcombine_f32(vdup_lane_f32(xd, 0), vdup_lane_f32(xd, 1));
++                f[p] = vfmaq_f32(f[p], vcvtq_f32_s32(sum[p]), s);
++            }
++        }
++        // Keep output offsets out of the integer inner loop's live range.
++        int stride = ld;
++        __asm__ volatile("" : "+r"(stride));
++        float32x2_t d = {row_scale(w) * scale, row_scale(w + m->stride) * scale};
++        for (int p = 0; p < P; p++) {
++            float32x4_t out = vmulq_f32(f[p], vcombine_f32(d, d));
++            vst1_f32(y + r + 2 * p * stride, vget_low_f32(out));
++            vst1_f32(y + r + (2 * p + 1) * stride, vget_high_f32(out));
++        }
++    }
++}
++KEEP void nv8(const Mat *m, Scratch z, float *y, float s, int i, int j, int ld) { expert(m, z, y, s, i, j, 4, ld); }
++KEEP void nv4(const Mat *m, Scratch z, float *y, float s, int i, int j, int ld) { expert(m, z, y, s, i, j, 2, ld); }
++
++#endif
++void nvq2_rows_batch(const Mat *m, const Act *x, float *y, int ld, float scale, int i, int j) {
++#if C1_I8MM
++    if (c1_nv && x->N >= 4 && m->K <= C1_K && !(i & 3)) {
++        int last = j & ~3;
++        Scratch z = workspace();
++        int n = 0;
++        while (n+4 <= x->N) {
++            int p = x->N-n >= 8 ? 4 : 2;
++            pairs(x,n,p,256,z);
++            (p==4 ? nv8 : nv4)(m,z,y+(size_t)n*ld,scale,i,last,ld);
++            n += 2*p;
++        }
++        if (n < x->N) {
++            Act a = c1_tail(x,n);
++            nvq2_sdot(m,&a,y+(size_t)n*ld,ld,scale,i,last);
++        }
++        for (int r=last; r<j; r++) nvqb_row_scalar(m,x,y,ld,scale,r);
++        return;
++    }
++#endif
++    nvq2_sdot(m,x,y,ld,scale,i,j);
++}
