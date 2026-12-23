@@ -12,8 +12,8 @@ import unicodedata
 ROOT = Path(__file__).resolve().parents[1]
 ALLOW = set("""
 .gitignore LICENSE NOTICE README.md
-docs/BENCHMARKS.md docs/MEMORY-BUDGET-32K.md docs/GATEWAY-COMPACT-DESIGN.md
-patches/m44-base.patch patches/m47-aio-overlap.patch patches/m52-lossless-32k.patch patches/m52d-qsa39-sparse.patch patches/m52-64k-fp16.patch patches/route-c-i8mm.patch patches/m61-livepar-prefill-i8mm.patch patches/gateway-auto-compact.patch patches/m53-int8-kv-128k.patch
+docs/BENCHMARKS.md docs/MEMORY-BUDGET-32K.md docs/GATEWAY-COMPACT-DESIGN.md docs/M7-ON-DEVICE-LORA.md
+patches/m44-base.patch patches/m47-aio-overlap.patch patches/m52-lossless-32k.patch patches/m52d-qsa39-sparse.patch patches/m52-64k-fp16.patch patches/route-c-i8mm.patch patches/m61-livepar-prefill-i8mm.patch patches/gateway-auto-compact.patch patches/m53-int8-kv-128k.patch patches/gateway-m7-guard.patch
 tests/ordered_gdn.c tests/ring52.c tests/probe_aio.c tests/m52c_test.c tests/window.h tests/mode.h
 profiles/dimensity-9300-qwen4-35b/profile.env profiles/dimensity-9300-qwen4-35b/README.md
 profiles/snapdragon-778g-minicpm5-15b/profile.env profiles/snapdragon-778g-minicpm5-15b/README.md

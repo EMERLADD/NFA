@@ -7,11 +7,12 @@ Profile-driven Flash-MoE inference and long-context experiments for ARM64 Androi
 - **64K 全精度 FP16 实机上线（B5）**：单进程完成 `48K → 65,408 → 65,535 + 1` 完整 **65,536** 上下文验证，1K / 32K / 60K 三段远距检索 **12/12**（105/105 ID 一致），`M5.2d` 扫描仅占解码 **1.12%**，六段 `MLOCK_ONFAULT` 全锁页且 **VmSwap = 0**；满载仍保留 **2,855.15 MiB（约 2.79 GiB）** 可用内存，日常 32K 以内按需锁页不额外占用。可选的 **M5.3 历史 INT8 KV** 原型预计可再释放 **595.62 MiB**。
 - **M6.1 精准预填加速上线**：去掉在大内存页缓存场景反而偏重的 `io_uring`，保留原版 `Linux AIO` 解码路径，仅对大批量预填（`N ≥ 16`）启用 `I8MM (SMMLA)` + 长 live 追加恢复并行预读（`NFA_LIVE_PAR_MIN=64`）。K70 实机 ABBA **544 token 逐位一致**，**`live +1,024` 长追加预填 +14.85%**，综合预填 **+5.67%**、解码 **+1.24%**。
 - **M5.3 历史 INT8 KV（面向 128K）**：最近 4,096 行保 FP16、更早历史压 INT8，离线实测 64K 省 **593.00 MiB**、128K 省 **1,228.00 MiB（1.20 GiB）**，余弦相似度 **0.99995**，Top-5 **100%**。
-- **网关自动折叠与读图优化**：`nordchat` 新增 80% 阈值纯 C 确定性自动折叠（70K → 4.8K，100% 保持工具调用对完整）；读图编码器 `nordvis` 实测 **4 核 A720（10.76 s，1.95× 提速，逐字节零损）** 优于 Mali-G720 Vulkan GPU（13.93 s，含冷启动）。
+- **网关自动折叠、纠错护栏与读图优化**：`nordchat` 支持 80% 阈值纯 C 确定性自动折叠（70K → 4.8K）、**M7-Guard 三重纠错护栏**（畸形工具 JSON 修复 106/106、连续报错自检引导 35/35、复读机止损 10/10）及 `CHAT` 档温度采样；读图 `nordvis` 实测 **4 核 A720（10.76 s，1.95× 提速，逐字节零损）** 优于 Mali-G720 Vulkan GPU（13.93 s）。
+- **M7.5 12 GB 手机端 35B MoE 原地 LoRA 微调**：在天玑 9300+ 手机本地完成真实 Qwen4 第 39 层交叉熵反向传播训练（12 步，**4.36 s/步**，峰值 RSS **1.36 GiB**，电池 **32.6°C**，**VmSwap = 0**），挂载 13.13 MiB F16 适配器后，34 题黑盒评测总分由 `23/34 → 27/34`（**独立盲测留出集 `6/12 (50%) → 9/12 (75%)`**，零退化，零遗忘；详情见 [M7 端侧微调实证](docs/M7-ON-DEVICE-LORA.md)）。
 
 这里的“无损”指保留既定 NVQ2 权重、路由数和 FP16 KV 精度，以单步参考、逐 ID 和逐字节对照验证计算。B1 双路径检查 8,205 行 KV 全部通过，三模式各 440 个输出 ID 一致。真机最远 32,535 个位置，32,768 端点由合成单测覆盖。有限样本无法证明任意输入、硬件及编译器上的数学等价，也不能据此推断与未量化模型等价。
 
-[完整基准](docs/BENCHMARKS.md) · [32K 内存账](docs/MEMORY-BUDGET-32K.md) · [Compact 网关设计](docs/GATEWAY-COMPACT-DESIGN.md)
+[完整基准](docs/BENCHMARKS.md) · [32K 内存账](docs/MEMORY-BUDGET-32K.md) · [Compact 网关设计](docs/GATEWAY-COMPACT-DESIGN.md) · [M7 端侧 35B LoRA 微调](docs/M7-ON-DEVICE-LORA.md)
 
 ## 从专家读取到长上下文
 
@@ -29,6 +30,8 @@ Profile-driven Flash-MoE inference and long-context experiments for ARM64 Androi
 |M6.1 精准预填加速|基于 B6 64K，保留原版 `Linux AIO` 解码路径，仅 `N ≥ 16` 预填启用 `SMMLA` + `NFA_LIVE_PAR_MIN=64`。K70 实机 `live +1024` 提速 **+14.85%**，综合预填 **+5.67%**、解码 **+1.24%**，补丁见 [m61-livepar-prefill-i8mm.patch](patches/m61-livepar-prefill-i8mm.patch)。|
 |M5.3 历史 INT8 KV|近期 4,096 行保 FP16，历史压 INT8 + FP16 scale。64K 省 **593 MiB**，128K 省 **1,228 MiB**，余弦相似度 **0.99995**，`NFA_M53_INT8=0` 逐字节回退，补丁见 [m53-int8-kv-128k.patch](patches/m53-int8-kv-128k.patch)。|
 |网关自动折叠（Compact）|输入超 80% 上下文自动折叠中间旧轮次，永久保留 system / 首轮目标 / 最近轮次及完整 `tool_calls`/`tool` 配对。70K → 4.8K（−93.1%），补丁见 [gateway-auto-compact.patch](patches/gateway-auto-compact.patch)。|
+|网关 M7-Guard 护栏|畸形 `<tool_call>` JSON 宽容修复（106/106）+ 连续工具报错自检引导（35/35）+ 复读机死循环截断（10/10，正常列表零误杀），`NFA_M7GUARD=0` 一键回退，补丁见 [gateway-m7-guard.patch](patches/gateway-m7-guard.patch)。|
+|M7.4 / M7.5 端侧 LoRA|纯 C 精确末层交叉熵反传（梯度误差 `6.6×10⁻⁸`），12 GB 手机原地 12 步训练（4.36 s/步，1.36 GiB RSS，VmSwap=0），独立留出盲测 `50% → 75%`，详见 [M7 实证](docs/M7-ON-DEVICE-LORA.md)。|
 
 ## Cross-SoC & Cross-Model Validation
 

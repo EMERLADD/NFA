@@ -1,0 +1,355 @@
+--- a/nordchat.c
++++ b/nordchat.c
+@@ -59,0 +60,2 @@
++static int m7_enabled = 1;
++static size_t token_bound;
+@@ -130 +132 @@
+-static void hput(int *h, int hn, char **keys, int k) { size_t n = strlen(keys[k]); uint32_t i = hs(keys[k], n) & (hn - 1); while (h[i] >= 0) i = (i + 1) & (hn - 1); h[i] = k; }
++static size_t hput(int *h, int hn, char **keys, int k) { size_t n = strlen(keys[k]); uint32_t i = hs(keys[k], n) & (hn - 1); while (h[i] >= 0) i = (i + 1) & (hn - 1); h[i] = k; return n; }
+@@ -142,2 +144,8 @@
+-    for (vhn = 1; vhn < nvocab * 2; vhn <<= 1); vh = malloc(4 * vhn); memset(vh, 0xff, 4 * vhn); for (int i = 0; i < nvocab; i++) hput(vh, vhn, vtok, i);
+-    for (mhn = 1; mhn < nmerge * 2; mhn <<= 1); mh = malloc(4 * mhn); memset(mh, 0xff, 4 * mhn); for (int i = 0; i < nmerge; i++) hput(mh, mhn, mstr, i);
++    for (vhn = 1; vhn < nvocab * 2; vhn <<= 1) {}
++    vh = malloc(4 * vhn); memset(vh, 0xff, 4 * vhn);
++    for (int i = 0; i < nvocab; i++) {
++        size_t bytes = hput(vh, vhn, vtok, i);
++        if (m7_enabled && bytes > token_bound) token_bound = bytes;
++    }
++    for (mhn = 1; mhn < nmerge * 2; mhn <<= 1) {}
++    mh = malloc(4 * mhn); memset(mh, 0xff, 4 * mhn); for (int i = 0; i < nmerge; i++) hput(mh, mhn, mstr, i);
+@@ -441 +449,3 @@
+-    char line[65536]; int gone = 0, got;
++    // on_toks returns 0 to continue, positive on disconnect, or the
++    // negative accepted count for a successful early stop. Drain through D.
++    char line[65536]; int gone = 0, got, cut = 0;
+@@ -469 +479,10 @@
+-            else if (line[0] == 'T' && line[1] == ' ') { int k = parse_ids(line + 2, t, 4096); r->ngen += k; r->passes++; wcast_ids('T', t, k); if (!gone && r->on_toks(r->u, t, k)) gone = 1; }   // keep draining
++            else if (line[0] == 'T' && line[1] == ' ' && !cut) {
++                int k = parse_ids(line + 2, t, 4096);
++                if (!m7_enabled) wcast_ids('T', t, k);
++                int status = gone ? 0 : r->on_toks(r->u, t, k);
++                if (status < 0) { cut = 1; k = -status; }
++                if (status) gone = 1;
++                r->ngen += k;
++                r->passes++;
++                if (m7_enabled) wcast_ids('T', t, k);
++            }
+@@ -479 +498 @@
+-        return gone ? -2 : 0;
++        return gone && !cut ? -2 : 0;
+@@ -501 +520,5 @@
+-        else if ((q = strstr(line, "tokens:")) && q - line < 8) { int k = parse_ids(q + 7, t, 8192); r->ngen = k; if (r->on_toks(r->u, t, k)) { gone = 1; break; } }
++        else if ((q = strstr(line, "tokens:")) && q - line < 8) { int k = parse_ids(q + 7, t, 8192); r->ngen = k;
++            int status = r->on_toks(r->u, t, k);
++            if (status < 0) { cut = 1; r->ngen = -status; }
++            if (status) { gone = 1; break; }
++        }
+@@ -505 +528 @@
+-    if (gone) return -2;
++    if (gone && !cut) return -2;
+@@ -663,0 +687,167 @@
++// The request parser deliberately tolerates incomplete input. Validate generated
++// JSON independently before interpreting any field as a tool invocation.
++static int m7_hex4(const char **p) {
++    int v = 0;
++    for (int i = 0; i < 4; ++i) {
++        int c = (unsigned char)**p;
++        if (c >= '0' && c <= '9') v = v*16 + c-'0';
++        else if ((c|32) >= 'a' && (c|32) <= 'f') v = v*16 + (c|32)-'a'+10;
++        else return -1;
++        ++*p;
++    }
++    return v;
++}
++
++static const char *m7_string(const char *p) {
++    if (*p++ != '"') return NULL;
++    while (*p != '"') {
++        unsigned c = (unsigned char)*p++;
++        if (c < 32) return NULL;
++        if (c == '\\') {
++            if (*p == 'u') {
++                ++p;
++                int u = m7_hex4(&p);
++                if (u <= 0 || (u >= 0xdc00 && u <= 0xdfff)) return NULL;
++                if (u >= 0xd800 && u <= 0xdbff) {
++                    if (*p++ != '\\' || *p++ != 'u') return NULL;
++                    int low = m7_hex4(&p);
++                    if (low < 0xdc00 || low > 0xdfff) return NULL;
++                }
++            } else if (!*p || !strchr("\"\\/bfnrt", *p++)) return NULL;
++        } else if (c >= 128) {
++            unsigned next = (unsigned char)*p;
++            if (c < 0xc2 || c > 0xf4 || (c == 0xe0 && next < 0xa0) ||
++                (c == 0xed && next >= 0xa0) || (c == 0xf0 && next < 0x90) ||
++                (c == 0xf4 && next >= 0x90)) return NULL;
++            for (int i = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3; i; --i)
++                if ((*p++ & 0xc0) != 0x80) return NULL;
++        }
++    }
++    return p+1;
++}
++
++static int m7_digit(char c) { return c >= '0' && c <= '9'; }
++static const char *m7_number(const char *p) {
++    if (*p == '-') ++p;
++    if (!m7_digit(*p)) return NULL;
++    if (*p == '0') ++p;
++    else while (m7_digit(*p)) ++p;
++    if (*p == '.') {
++        if (!m7_digit(*++p)) return NULL;
++        while (m7_digit(*p)) ++p;
++    }
++    if (*p == 'e' || *p == 'E') {
++        ++p;
++        if (*p == '+' || *p == '-') ++p;
++        if (!m7_digit(*p)) return NULL;
++        while (m7_digit(*p)) ++p;
++    }
++    return p;
++}
++
++typedef struct { char *name; const char *args, *end; int repaired; } M7Call;
++static int m7_keycmp(const void *a, const void *b) {
++    return strcmp(*(char *const *)a, *(char *const *)b);
++}
++
++static const char *m7_value(const char *p, int depth, M7Call *root) {
++    if (depth > 64) return NULL;
++    if (*p == '"') return m7_string(p);
++    if (!strncmp(p,"true",4) || !strncmp(p,"null",4)) return p+4;
++    if (!strncmp(p,"false",5)) return p+5;
++    if (*p != '[' && *p != '{') return m7_number(p);
++
++    int object = *p == '{';
++    char close = object ? '}' : ']';
++    p = jws(p+1);
++    if (*p == close) return p+1;
++    char **keys = NULL;
++    size_t count = 0, cap = 0;
++    const char *result = NULL;
++    for (;;) {
++        char *key = NULL;
++        if (object) {
++            if (!m7_string(p)) break;
++            if (count == cap) {
++                cap = cap ? cap*2 : 8;
++                char **more = realloc(keys, cap * sizeof *keys);
++                if (!more) break;
++                keys = more;
++            }
++            keys[count++] = key = jstr(&p);
++            p = jws(p);
++            if (*p != ':') break;
++            p = jws(p+1);
++        }
++        const char *start = p;
++        p = m7_value(p, depth+1, NULL);
++        if (!p) break;
++        if (root && object) {
++            if (!strcmp(key,"name")) {
++                if (*start != '"' || root->name) break;
++                root->name = jstr(&start);
++            } else if (!strcmp(key,"arguments")) {
++                if (*start != '{') break;
++                root->args = start;
++                root->end = p;
++            }
++        }
++        p = jws(p);
++        if (*p == close) { result = p+1; break; }
++        if (*p != ',') {
++            // Only the root may close virtually. The caller must still
++            // consume the entire suffix as comments / matching fence / EOF.
++            if (root) { root->repaired = 1; result = p; }
++            break;
++        }
++        p = jws(p+1);
++    }
++    if (result && count > 1) {
++        qsort(keys, count, sizeof *keys, m7_keycmp);
++        for (size_t i = 1; i < count; ++i)
++            if (!strcmp(keys[i-1],keys[i])) { result = NULL; break; }
++    }
++    for (size_t i = 0; i < count; ++i) free(keys[i]);
++    free(keys);
++    return result;
++}
++
++static const char *m7_margin(const char *p, M7Call *call) {
++    for (;;) {
++        p = jws(p);
++        if (*p == '#' || !strncmp(p,"//",2)) p += strcspn(p,"\r\n");
++        else if (!strncmp(p,"/*",2)) {
++            p = strstr(p+2,"*/");
++            if (!p) return NULL;
++            p += 2;
++        } else return p;
++        call->repaired = 1;
++    }
++}
++
++static int m7_json(const char *blk, char *name, Sb *args, int *repaired) {
++    M7Call call = {0};
++    const char *p = m7_margin(blk, &call);
++    if (!p) return 0;
++    int fenced = !strncmp(p,"```",3);
++    if (fenced) {
++        call.repaired = 1;
++        p = jws(p+3);
++        if (!strncasecmp(p,"json",4)) p += 4;
++        p = m7_margin(p, &call);
++    }
++    if (!p || *p != '{') return 0;
++    p = m7_value(p, 0, &call);
++    if (p) p = m7_margin(p, &call);
++    if (p && fenced) p = !strncmp(p,"```",3) ? m7_margin(p+3, &call) : NULL;
++    int ok = p && !*p && call.args && call.name && *call.name && strlen(call.name) <= 64 &&
++        !call.name[strspn(call.name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")];
++    if (ok) {
++        strcpy(name,call.name);
++        sb_put(args,call.args,call.end-call.args);
++        *repaired |= call.repaired;
++    }
++    free(call.name);
++    return ok;
++}
++
+@@ -668 +858 @@
+-    int nc = 0; sb_str(out, "[");
++    int nc = 0, repaired = 0; sb_str(out, "[");
+@@ -698,0 +889,2 @@
++        } else if (m7_enabled) {
++            if (!m7_json(blk, name, &args, &repaired)) goto invalid_call;
+@@ -719,0 +912 @@
++    if (repaired) fprintf(stderr, "m7guard: repaired tool_call\n");
+@@ -1120,0 +1314,21 @@
++static int m7_tool_error(const char *s) {
++    if (HAS(s,"Traceback (most recent call last)", "Error:", "No such file or directory",
++            "command not found", "SyntaxError")) return 1;
++    for (const char *p = s; (p = strstr(p, "\"error\"")); p += 7) {
++        const char *v = jws(p+7);
++        if (*v != ':') continue;
++        v = jws(v+1);
++        if (*v && strncmp(v,"null",4) && strncmp(v,"false",5) &&
++            strncmp(v,"\"\"",2) && *v != '0') return 1;
++    }
++    for (const char *p = s; *p; ++p) {
++        if ((*p != 'e' && *p != 'E') || strncasecmp(p,"exit code",9)) continue;
++        const char *v = jws(p+9);
++        if (*v == '=' || *v == ':') v = jws(v+1);
++        if (*v == '-' || *v == '+') ++v;
++        while (*v == '0') ++v;
++        if (m7_digit(*v)) return 1;
++    }
++    return 0;
++}
++
+@@ -1122,0 +1337 @@
++    J *previous_tool = NULL;
+@@ -1148,0 +1364,3 @@
++        if (m7_enabled && strcmp(role, "tool") &&
++            (strcmp(role, "assistant") || !calls || calls->type != 4 || !calls->kid))
++            previous_tool = NULL;
+@@ -1186 +1404,8 @@
+-            if (!m->next && loopguard_repeat(prev_calls, last_calls)) {
++            int loop = !m->next && loopguard_repeat(prev_calls, last_calls);
++            int nudge = 0;
++            if (m7_enabled && !m->next && !loop && previous_tool && m7_tool_error(txt)) {
++                char *prev = content_text(jget(previous_tool, "content"));
++                nudge = m7_tool_error(prev);
++                free(prev);
++            }
++            if (loop || nudge) {
+@@ -1188,2 +1413,3 @@
+-                int extra[sizeof note];
+-                int count = encode(note, extra);
++                static const char hint[] = "\n[先核对路径、参数和报错根因，别盲目重复同一方法。]";
++                int extra[sizeof note > sizeof hint ? sizeof note : sizeof hint];
++                int count = encode(loop ? note : hint, extra);
+@@ -1192 +1418 @@
+-                    snprintf(err, errn, "loopguard reminder does not fit");
++                    snprintf(err, errn, "%s reminder does not fit", loop ? "loopguard" : "m7guard");
+@@ -1196,0 +1423 @@
++                if (!loop) fprintf(stderr, "m7guard: error_nudge=1\n");
+@@ -1197,0 +1425 @@
++            if (m7_enabled) previous_tool = m;
+@@ -1214 +1442 @@
+-static int build_prompt(J *msgs, J *tools, int *ids, int cap, Img *img, int *nimg, char *err, size_t errn) {
++static int __attribute__((unused)) build_prompt(J *msgs, J *tools, int *ids, int cap, Img *img, int *nimg, char *err, size_t errn) {
+@@ -1219 +1447 @@
+-typedef struct { int fd, stream, nout, hidden, hidden_count, forced, *record, room; double heartbeat; size_t sent; int intool; unsigned char pend[8]; int npend; char *all; size_t alen, acap; int *gen; int ngen; long created; double t0, tfirst; } Oai;
++typedef struct { int fd, stream, nout, hidden, hidden_count, forced, *record, room; double heartbeat; size_t sent; int intool; unsigned char pend[8]; int npend; char *all; size_t alen, acap; int *gen; int ngen, repeat_cut, body_start; long created; double t0, tfirst; } Oai;
+@@ -1225,0 +1454,9 @@
++// Each candidate checks three periods against the same suffix shifted by L.
++static int m7_repeat(const int *gen, int n) {
++    for (int len = 16; len <= 64 && 4*len <= n; ++len) {
++        if (gen[n-1] != gen[n-1-len]) continue;
++        if (!memcmp(gen+n-4*len, gen+n-3*len, 3*len*sizeof *gen)) return len;
++    }
++    return 0;
++}
++
+@@ -1227 +1464 @@
+-    Oai *o = u; unsigned char buf[16384]; int n = 0;
++    Oai *o = u; unsigned char local[16384], *buf = local; int n = 0, status = 0;
+@@ -1237,0 +1475,6 @@
++    // Large T frames can expand past the normal stack buffer before a cut.
++    // Encoded vocabulary length bounds the raw bytes of every decoded token.
++    if (m7_enabled && token_bound * k + sizeof o->pend > sizeof local) {
++        buf = malloc(token_bound * k + sizeof o->pend);
++        if (!buf) return 1;
++    }
+@@ -1247,0 +1491,13 @@
++        if (m7_enabled) {
++            if (o->body_start < 0) {
++                if (t[i] == 248069) o->body_start = o->ngen;
++                continue;
++            }
++            int len = m7_repeat(o->gen + o->body_start, o->ngen - o->body_start);
++            if (len) {
++                fprintf(stderr, "m7guard: repeat_cut len=%d count=4\n", len);
++                o->repeat_cut = 1;
++                status = -(i+1);
++                break;
++            }
++        }
+@@ -1252,4 +1508,6 @@
+-    if (!n) return 0;
+-    while (o->alen + n + 1 > o->acap) o->all = realloc(o->all, o->acap *= 2);
+-    memcpy(o->all + o->alen, buf, n); o->alen += n; o->all[o->alen] = 0;
+-    if (!o->stream || o->intool) return 0;
++    if (n) {
++        while (o->alen + n + 1 > o->acap) o->all = realloc(o->all, o->acap *= 2);
++        memcpy(o->all + o->alen, buf, n); o->alen += n; o->all[o->alen] = 0;
++    }
++    if (buf != local) free(buf);
++    if (!n || !o->stream || o->intool) return status;
+@@ -1259 +1517 @@
+-    if (safe <= o->sent) return 0;
++    if (safe <= o->sent) return status;
+@@ -1263 +1521 @@
+-    int r = oai_chunk(o, d, NULL, NULL); free(e); free(d); return r;
++    int r = oai_chunk(o, d, NULL, NULL); free(e); free(d); return r ? r : status;
+@@ -1286 +1544 @@
+-    if(rc==0 && used>0 && used<=limit && o->room==limit-used &&
++    if(rc==0 && !o->repeat_cut && used>0 && used<=limit && o->room==limit-used &&
+@@ -1336 +1594,2 @@
+-    Oai o = { .hidden=g_think && strcmp(focus.effort,"legacy"), .fd = fd, .stream = stream, .acap = 1024, .created = time(NULL), .t0 = now() }; o.all = malloc(o.acap); o.all[0] = 0; o.gen = malloc(4 * (max + 64));
++    Oai o = { .body_start = g_think && !strcmp(focus.effort,"legacy") ? -1 : 0,
++              .hidden=g_think && strcmp(focus.effort,"legacy"), .fd = fd, .stream = stream, .acap = 1024, .created = time(NULL), .t0 = now() }; o.all = malloc(o.acap); o.all[0] = 0; o.gen = malloc(4 * (max + 64));
+@@ -1343 +1602 @@
+-    if (rc == 0 && !g_think) {   // memo without the closing <|im_end|> (build_prompt adds <|im_end|>\n itself): re-sent history is then the engine's
++    if (rc == 0 && !g_think && !(o.repeat_cut && o.npend)) {   // memo without the closing <|im_end|> (build_prompt adds <|im_end|>\n itself): re-sent history is then the engine's
+@@ -1367 +1626,3 @@
+-        Sb calls = { 0 }; size_t clen = o.alen; int ncall = stopped ? parse_calls(o.all, &calls, &clen) : 0;
++        Sb calls = { 0 }; size_t clen = o.alen;
++        int ncall = stopped && (!m7_enabled || !memchr(o.all, 0, o.alen))
++            ? parse_calls(o.all, &calls, &clen) : 0;
+@@ -1489,0 +1751,2 @@
++    const char *guard = getenv("NFA_M7GUARD");
++    m7_enabled = !guard || strcmp(guard, "0");
+@@ -1510 +1773,2 @@
+-    for (char *t = strtok(pb, ","); t; t = strtok(NULL, ",")) {
++    char *save = NULL;
++    for (char *t = strtok_r(pb, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
