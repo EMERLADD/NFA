@@ -5,7 +5,9 @@ Profile-driven Flash-MoE inference and long-context experiments for ARM64 Androi
 **12 GB · Dimensity 9300+ · Qwen4-35B-A3B NVQ2 · 每 token 完整选用 8 个专家。**
 - **32K 线上无损 FP16（B2 + M5.2d）**：32,416 输入 + 119 输出，头/中/尾代码检索 **12/12**，最低可用 **3,660.46 MiB**，**VmSwap = 0**；接入 `M5.2d`（QSA39 + Sink64 + Recent256）后，32K 配对解码从 **4.830 → 5.334 token/s（+10.43%）**，扫描耗时降 **92.65%**，零接受率损失。
 - **64K 全精度 FP16 实机上线（B5）**：单进程完成 `48K → 65,408 → 65,535 + 1` 完整 **65,536** 上下文验证，1K / 32K / 60K 三段远距检索 **12/12**（105/105 ID 一致），`M5.2d` 扫描仅占解码 **1.12%**，六段 `MLOCK_ONFAULT` 全锁页且 **VmSwap = 0**；满载仍保留 **2,855.15 MiB（约 2.79 GiB）** 可用内存，日常 32K 以内按需锁页不额外占用。可选的 **M5.3 历史 INT8 KV** 原型预计可再释放 **595.62 MiB**。
-- **ARMv9 I8MM (`SMMLA`) 探索（Route C）**：单算子全形状 `memcmp == 0` 逐位一致（`IQ4X4 +45%~47%`、`Q4X4 +51%~52%`、`NVQ2 N=8 +70%~72%`）；天玑 9300+ 实机 384 token 逐位零误差，实证冷预填主要受 UFS 读盘与温控约束（`2048/4536 +3.2%~3.5%`，长 live 追加扣热暂停 **+13.05%**）。
+- **M6.1 精准预填加速上线**：去掉在大内存页缓存场景反而偏重的 `io_uring`，保留原版 `Linux AIO` 解码路径，仅对大批量预填（`N ≥ 16`）启用 `I8MM (SMMLA)` + 长 live 追加恢复并行预读（`NFA_LIVE_PAR_MIN=64`）。K70 实机 ABBA **544 token 逐位一致**，**`live +1,024` 长追加预填 +14.85%**，综合预填 **+5.67%**、解码 **+1.24%**。
+- **M5.3 历史 INT8 KV（面向 128K）**：最近 4,096 行保 FP16、更早历史压 INT8，离线实测 64K 省 **593.00 MiB**、128K 省 **1,228.00 MiB（1.20 GiB）**，余弦相似度 **0.99995**，Top-5 **100%**。
+- **网关自动折叠与读图优化**：`nordchat` 新增 80% 阈值纯 C 确定性自动折叠（70K → 4.8K，100% 保持工具调用对完整）；读图编码器 `nordvis` 实测 **4 核 A720（10.76 s，1.95× 提速，逐字节零损）** 优于 Mali-G720 Vulkan GPU（13.93 s，含冷启动）。
 
 这里的“无损”指保留既定 NVQ2 权重、路由数和 FP16 KV 精度，以单步参考、逐 ID 和逐字节对照验证计算。B1 双路径检查 8,205 行 KV 全部通过，三模式各 440 个输出 ID 一致。真机最远 32,535 个位置，32,768 端点由合成单测覆盖。有限样本无法证明任意输入、硬件及编译器上的数学等价，也不能据此推断与未量化模型等价。
 
@@ -23,7 +25,10 @@ Profile-driven Flash-MoE inference and long-context experiments for ARM64 Androi
 |M5.2b KV-only|无输出的 MTP 追赶只生成必要 KV。7,817 输入续写的首字后追赶 8.916 → 0.588 s（−93.4%），解码 3.869 → 5.968 token/s（+54.2%）。该次整轮反而多用 17.15 s。|
 |M5.2d QSA39 稀疏草稿|普通 MTP 草稿仅看 `Sink64 + Recent256 + 主干末层 QSA39` 选块，零额外建表开销（0.65 ms）。32K ABBA 扫描降 **92.65%**，验证批次 **28 → 28（零增加）**，解码 **+10.43%**；64K 扫描仅占 **1.12%**，Dense 回退为 **0**。|
 |64K 边界与内存护栏（B5）|`--ctx 65568`（对外承诺 65,536）、前后向严格越界拒绝、`p4 >32K → 0 槽` 与 `NFA_PS_MAX_POS=16384` 快照上限。12 GB 实机跑通 65,535 + 1 与 12/12 三段检索，VmSwap = 0。|
-|Route C · I8MM (`SMMLA`)|`IQ4X4/Q4X4` 与 `NVQ2 (N≥4)` 寄存器内重排走 `SMMLA` + 长 live 追加恢复并行预读（`NFA_LIVE_PAR_MIN`）。全形状 `memcmp == 0`，以独立开关合入候选补丁 [route-c-i8mm.patch](patches/route-c-i8mm.patch)。|
+|Route C · I8MM (`SMMLA`)|`IQ4X4/Q4X4` 与 `NVQ2 (N≥4)` 寄存器内重排走 `SMMLA` + 长 live 追加恢复并行预读（`NFA_LIVE_PAR_MIN`）。全形状 `memcmp == 0`，探索补丁见 [route-c-i8mm.patch](patches/route-c-i8mm.patch)。|
+|M6.1 精准预填加速|基于 B6 64K，保留原版 `Linux AIO` 解码路径，仅 `N ≥ 16` 预填启用 `SMMLA` + `NFA_LIVE_PAR_MIN=64`。K70 实机 `live +1024` 提速 **+14.85%**，综合预填 **+5.67%**、解码 **+1.24%**，补丁见 [m61-livepar-prefill-i8mm.patch](patches/m61-livepar-prefill-i8mm.patch)。|
+|M5.3 历史 INT8 KV|近期 4,096 行保 FP16，历史压 INT8 + FP16 scale。64K 省 **593 MiB**，128K 省 **1,228 MiB**，余弦相似度 **0.99995**，`NFA_M53_INT8=0` 逐字节回退，补丁见 [m53-int8-kv-128k.patch](patches/m53-int8-kv-128k.patch)。|
+|网关自动折叠（Compact）|输入超 80% 上下文自动折叠中间旧轮次，永久保留 system / 首轮目标 / 最近轮次及完整 `tool_calls`/`tool` 配对。70K → 4.8K（−93.1%），补丁见 [gateway-auto-compact.patch](patches/gateway-auto-compact.patch)。|
 
 ## Cross-SoC & Cross-Model Validation
 
@@ -54,7 +59,9 @@ python3 tools/profile.py profiles/dimensity-9300-qwen4-35b/profile.env
 - **Mali-G720 Vulkan 预填**。矩阵误差很小，五组完整输出全部分叉。同频目标下 512 和 2,048 输入的首字耗时分别增加 16.70% 和 25.17%。保留 CPU。
 - **M5.2c 固定滑窗**。保留最早 64 和最近 2,048 行使扫描减少 94.18%，主干验证由 28 批增至 58 批，吞吐下降 10.04%。稠密草稿胜出。
 - **全精度 FP16 KV 与可选 INT8 KV**。12 GB 设备上 32K 与 64K 全精度 FP16 均已通过无损验证且零交换（最低可用分别为 3,660.46 MiB 与 2,855.15 MiB），因采用 `MLOCK_ONFAULT` 按需锁页，日常短/中对话无额外常驻开销，默认保留全精度 FP16；**M5.3（近期 4K 保 FP16、历史压 INT8 KV，原型预计再省 595.62 MiB）** 作为可选进阶减负方向保留。
-- **ARMv9 I8MM (`SMMLA`) 实机取舍**。单核纯算子提速 +45%～72%，但天玑 9300+ 冷预填瓶颈在 UFS 读盘与 69°C 温控（4,536 输入读盘 143 GiB，净提速 +3.49%），解码 `N ≤ 11` 切 `SMMLA` 反而小幅掉速。保留为可开关候选补丁，后续仅建议对大批量预填（`N ≥ 16`）和长 live 追加启用。
+- **ARMv9 I8MM (`SMMLA`) 实机取舍**。单核纯算子提速 +45%～72%，但解码小批（`N ≤ 11`）切 `SMMLA` 反而小幅掉速。最终在 **M6.1** 中改为仅对预填（`N ≥ 16`）启用 `SMMLA` + 长追加并行预读，成功实现 `live +1024` 提速 **+14.85%** 且解码无回退。
+- **Root 域 `io_uring` vs `Linux AIO`**。独立 O_DIRECT 探针在 QD=8～32 上 `io_uring` 比 `Linux AIO` 快 +9.7%～12.9%（峰值 3,416 MiB/s）；但在充裕空闲内存（~6 GiB）的真实解码下，大多数波次仅缺页 1～3 个专家（95%+ 已在页缓存），`io_uring` 反而拖慢解码 10%～20%。线上保留 `Linux AIO`。
+- **视觉编码器（`nordvis`）GPU vs 4 核 CPU**。在 Mali-G720 上跑通完整 Vulkan 视觉编码（112 个矩阵乘全上 GPU，零 NaN/Inf），但含冷启动墙钟 13.69～13.93 s 仍慢于直接放宽至 **4 核 A720（10.76～10.80 s，比原 2 核快 1.95× 且逐字节零损）**。线上采用 4 核 A720。
 - **Android 15 与 seccomp**。[Android 应用过滤策略](https://security.googleblog.com/2023/06/learnings-from-kctf-vrps-42-linux.html)限制 io_uring。目标执行环境实测传统 Linux AIO 可用，QD64 首次轮询仍有在途请求。不同进程域和文件系统要各自验证。
 
 ## 运行、回滚与电源

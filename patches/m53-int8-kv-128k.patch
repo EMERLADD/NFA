@@ -1,0 +1,503 @@
+--- a/build/nord/forward.c
++++ b/build/nord/forward.c
+@@ -211,6 +211,7 @@
+ }
+ 
+ // ------------------------------------------------------------------ state
++#include "m53.h"
+ #define STATE_ALLOC(field, count) do { \
+     s->bytes.field = (size_t)(count) * sizeof *s->field; \
+     s->field = calloc(1, s->bytes.field); \
+@@ -231,9 +232,14 @@
+     STATE_ALLOC(ple_state, (size_t)(m->ple_conv_k - 1) * m->ple_ngram * m->hc * m->n_embd);
+     STATE_ALLOC(tok_hist, max_ctx + MAXT);
+     size_t kvn = (size_t)na * max_ctx * m->n_head_kv * m->head_dim;
+-    STATE_ALLOC(kc, kvn); STATE_ALLOC(vc, kvn);
++    if (live && flag52("NFA_M53_INT8",0) && init53(s,m,na)) {
++        fprintf(stderr,"M53 invalid window/model/context or mmap failed\n");
++        state_free(s);
++        return NULL;
++    }
++    if (!s->win53) { STATE_ALLOC(kc, kvn); STATE_ALLOC(vc, kvn); }
+     if (m->qsa && na) {   // QSA indexer keys, like the KV: calloc'd, pages touched as the context grows (~3.2 KB/token)
+-        s->ik_ring = live && m->qsa == 4 && max_ctx > RAW52;
++        s->ik_ring = live && flag52("NFA_M52A_RING",1) && m->qsa == 4 && max_ctx > RAW52;
+         STATE_ALLOC(ik, (size_t)na * stride52(s) * m->idx_dim);
+         STATE_ALLOC(ikp, (size_t)na * (max_ctx / m->qsa + 1) * m->idx_dim);
+     }
+@@ -254,13 +260,14 @@
+     memset(s->gdn_state, 0, (size_t)nl * m->ssm_dt_rank * S * S * 4);
+     memset(s->conv_state, 0, (size_t)nl * (m->ssm_d_conv - 1) * conv_dim * 4);
+     memset(s->ple_state, 0, (size_t)(m->ple_conv_k - 1) * m->ple_ngram * m->hc * m->n_embd * 4);
+-    s->n_past = 0; s->pending = 0; s->spec = 0;
++    s->past53 = 0; s->n_past = 0; s->pending = 0; s->spec = 0;
+ }
+ 
+ // after a spec forward of N tokens, keep the first a (1 <= a <= N)
+-void spec_commit(const Model *m, State *st, int a) {
++int spec_commit(const Model *m, State *st, int a) {
+     const int S = m->ssm_d_state, conv_dim = 2 * m->ssm_n_group * S + m->ssm_dt_rank * S, KC = m->ssm_d_conv;
+     const int N = st->spec_N, H = KC - 1;
++    if (st->win53 && (a < 1 || N > NORD_MAXV || commit53(m,st,st->n_past-N,N,a))) return -1;
+     for (int li = 0; li < st->n_lin; li++) {   // conv state = last KC-1 rows of (saved state ++ inputs[0..a))
+         float *cs = st->conv_state + (size_t)li * H * conv_dim, *sv = st->conv_save + (size_t)li * H * conv_dim;
+         const float *in = st->conv_in + (size_t)li * NORD_MAXV * conv_dim;
+@@ -272,6 +279,7 @@
+     }
+     st->n_past = st->n_past - N + a;
+     st->pending = a; st->cur_buf ^= 1;   // the gdn rows of this pass are applied at the start of the next one
++    return 0;
+ }
+ 
+ // ------------------------------------------------------------------ small ops
+@@ -909,10 +917,21 @@
+     const int *cl = c->cells && c->ncell[t] >= 0 ? c->cells + (size_t)t * c->cstride : NULL;   // this token's QSA cells
+     const int npos = cl ? c->ncell[t] : c->pos0 + t + 1; const float scale = 1.0f / sqrtf((float)D);
+     const float *q = W.q + (size_t)t * 2 * H * D + h * 2 * D;
+-    const uint16_t *kc = st->kc + (size_t)c->ai * st->max_ctx * HKV * D, *vc2 = st->vc + (size_t)c->ai * st->max_ctx * HKV * D;
++    const int win = st->win53, first = win ? c->pos0+t+1-win : 0;
++    size_t base = (size_t)c->ai * (win ? st->stride53 : st->max_ctx) * HKV * D;
++    const uint16_t *kc = st->kc + base, *vc2 = st->vc + base;
++    float buf53[256];
+     float *sc = malloc(npos * 4), mx = -INFINITY;
+     for (int p = 0; p < npos; p++) {
+-        const uint16_t *k = kc + ((size_t)(cl ? cl[p] : p) * HKV + kvh) * D; float s = 0;
++        int pos = cl ? cl[p] : p;
++        if (pos < first) {
++            unpack53(buf53,history53(st,c->ai,pos,HKV)+kvh);
++            sc[p] = dotf(q,buf53,D)*scale;
++            if (sc[p] > mx) mx = sc[p];
++            continue;
++        }
++        const uint16_t *k = kc + ((size_t)(win ? slot53(st,pos) : pos)*HKV+kvh)*D;
++        float s = 0;
+ #if defined(__aarch64__)
+         float32x4_t a0 = vdupq_n_f32(0), a1 = a0;
+         for (int i = 0; i < D; i += 8) {
+@@ -934,7 +953,14 @@
+     for (int p = 0; p < npos; p++) { sc[p] = expf(sc[p] - mx); sum += sc[p]; }
+     float inv = 1.0f / (float)sum, acc[512] = { 0 };
+     for (int p = 0; p < npos; p++) {
+-        const uint16_t *v = vc2 + ((size_t)(cl ? cl[p] : p) * HKV + kvh) * D; float w = sc[p] * inv;
++        int pos = cl ? cl[p] : p;
++        float w = sc[p] * inv;
++        if (pos < first) {
++            unpack53(buf53,history53(st,c->ai,pos,HKV)+HKV+kvh);
++            for (int i=0; i<256; i++) acc[i] += w*buf53[i];
++            continue;
++        }
++        const uint16_t *v = vc2 + ((size_t)(win ? slot53(st,pos) : pos)*HKV+kvh)*D;
+ #if defined(__aarch64__)
+         for (int i = 0; i < D; i += 8) {
+             float16x8_t vh = vld1q_f16((const __fp16 *)v + i);
+@@ -974,13 +1000,15 @@
+             float *k = W.k + (size_t)t * HKV * D + h * D; float sc = rms_scale(k, D, m->eps);
+             for (int i = 0; i < D; i++) k[i] = (k[i] * sc) * L->k_norm[i];
+             if (nord_nimg) rope3(k, rp, m->rope_dims, m->rope_base); else rope(k, pos, m->rope_dims, m->rope_base);
+-            uint16_t *kc = st->kc + (((size_t)ai * st->max_ctx + pos) * HKV + h) * D;
+-            uint16_t *vc = st->vc + (((size_t)ai * st->max_ctx + pos) * HKV + h) * D;
++            size_t r = st->win53 ? (size_t)ai*st->stride53 + st->win53+t : (size_t)ai*st->max_ctx+pos;
++            uint16_t *kc = st->kc + (r*HKV+h)*D;
++            uint16_t *vc = st->vc + (r*HKV+h)*D;
+             const float *v = W.v + (size_t)t * HKV * D + h * D;
+             for (int i = 0; i < D; i++) { kc[i] = f32_to_fp16(k[i]); vc[i] = f32_to_fp16(v[i]); }
+         }
+     }
+     if (kv_only) return;
++    if (st->win53) preview53(st,ai,HKV,N);
+     AttCtx ac = { m, st, ai, N, st->n_past, NULL, NULL, 0 };
+     if (st->ik && L->iq_w) { int *cells, *ncell, cs; if (qsa_select(m, L, st, ai, N, x, &cells, &ncell, &cs)) { ac.cells = cells; ac.ncell = ncell; ac.cstride = cs; } }
+     if (il==39 && probe52.sink) capture52d(&ac);
+@@ -1358,6 +1386,7 @@
+ 
+ // ------------------------------------------------------------------ forward
+ int forward(Model *m, State *st, const int *tokens, int N, float *logits, bool all_logits) {
++    if (st->win53 && st->past53 != st->n_past) return -1;
+     if (N < 1 || N > NORD_MAXT || (st->spec && N > NORD_MAXV) ||
+         st->n_past < 0 || st->max_ctx < N || st->n_past > st->max_ctx - N) return -1;
+     position52=st->n_past+N;
+@@ -1398,6 +1427,7 @@
+     if (pend) { double tc = now_sec(); hc_combine(m, N, W.res, W.blk, W.inject); prof_t[P_HC] += now_sec() - tc; }
+     if (st->h_out) memcpy(st->h_out, W.res, (size_t)N * HE * 4);
+     for (int t = 0; t < N; t++) st->tok_hist[st->n_past + t] = tokens[t];
++    if (st->win53 && !st->spec && commit53(m,st,st->n_past,N,N)) return -1;
+     st->n_past += N;
+     st->pending = 0;
+     if (st->spec) st->spec_N = N;
+@@ -1507,14 +1537,25 @@
+ // copy the decode state (after a prefill) so several decode configs can start from the same point
+ static void qsa_copy(const Model *m, State *d, const State *s, int na);
+ // copy s into d where the two may have different max_ctx (only the first s->n_past KV rows); d->max_ctx >= s->n_past
+-void state_copy_prefix(const Model *m, State *d, const State *s, int is_mtp) {
++int state_copy_prefix(const Model *m, State *d, const State *s, int is_mtp) {
+     int na = 0, nl = 0; for (int i = 0; i < m->n_layer; i++) { if (m->L[i].recurrent) nl++; else na++; }
+     if (is_mtp) na = 1, nl = 0;
+     const size_t row = (size_t)m->n_head_kv * m->head_dim;
++    const int n = s->n_past;
++    if (n<0 || n>d->max_ctx || n>s->max_ctx || (s->win53 && n!=s->past53)) return 0;
++    // Different layouts can only exchange an exact, unwrapped FP16 prefix.
++    if (s->win53!=d->win53 && ((s->win53 && n>s->win53) || (d->win53 && n>d->win53))) return 0;
++    int hot = s->win53 && n>s->win53 ? s->win53 : n;
+     for (int a = 0; a < na; a++) {
+-        memcpy(d->kc + (size_t)a * d->max_ctx * row, s->kc + (size_t)a * s->max_ctx * row, (size_t)s->n_past * row * 2);
+-        memcpy(d->vc + (size_t)a * d->max_ctx * row, s->vc + (size_t)a * s->max_ctx * row, (size_t)s->n_past * row * 2);
+-    }
++        size_t to = (size_t)a*(d->win53 ? d->stride53 : d->max_ctx)*row;
++        size_t from = (size_t)a*(s->win53 ? s->stride53 : s->max_ctx)*row;
++        memcpy(d->kc+to,s->kc+from,(size_t)hot*row*2);
++        memcpy(d->vc+to,s->vc+from,(size_t)hot*row*2);
++        if (n>hot)
++            memcpy(cold53(d,a,0,m->n_head_kv),cold53(s,a,0,m->n_head_kv),
++                   (size_t)(n-hot)*2*m->n_head_kv*sizeof(Row53));
++    }
++    if (d->win53) d->past53 = s->n_past;
+     if (!is_mtp && d->ik && s->ik) qsa_copy(m, d, s, na);
+     if (!is_mtp) {
+         int S = m->ssm_d_state, conv_dim = 2 * m->ssm_n_group * S + m->ssm_dt_rank * S;
+@@ -1524,6 +1565,7 @@
+         memcpy(d->tok_hist, s->tok_hist, (size_t)s->n_past * sizeof(int));
+     }
+     d->n_past = s->n_past; d->pending = 0; d->spec = 0;
++    return 1;
+ }
+ // QSA keys of the first n_past cells (raw) and their complete blocks (pooled); the two states may differ in max_ctx
+ static void qsa_copy(const Model *m, State *d, const State *s, int na) {
+@@ -1544,6 +1586,7 @@
+ // everything but the KV rows (recurrent GDN/conv/PLE states, token history, position): for a snapshot whose KV rows are
+ // still in the live state, so saving and restoring it costs a few MB whatever the context length
+ int state_copy_nokv(const Model *m, State *d, const State *s) {
++    if ((d->win53 && s->n_past>d->win53) || (s->win53 && s->n_past>s->win53)) return 0;
+     if (!prompt52(s,s->n_past) || (size_t)s->n_past*sizeof(int)>d->bytes.tok_hist) return 0;
+     int nl = 0; for (int i = 0; i < m->n_layer; i++) if (m->L[i].recurrent) nl++;
+     int S = m->ssm_d_state, conv_dim = 2 * m->ssm_n_group * S + m->ssm_dt_rank * S;
+@@ -1551,24 +1594,16 @@
+     memcpy(d->conv_state, s->conv_state, (size_t)nl * (m->ssm_d_conv - 1) * conv_dim * 4);
+     memcpy(d->ple_state, s->ple_state, (size_t)(m->ple_conv_k - 1) * m->ple_ngram * m->hc * m->n_embd * 4);
+     memcpy(d->tok_hist, s->tok_hist, (size_t)s->n_past * sizeof(int));
++    if (d->win53) d->past53 = s->n_past;
+     d->n_past = s->n_past; d->pending = 0; d->spec = 0;
+     return 1;
+ }
+-void state_copy(const Model *m, State *d, const State *s, int is_mtp) {
+-    int na = 0, nl = 0; for (int i = 0; i < m->n_layer; i++) { if (m->L[i].recurrent) nl++; else na++; }
+-    if (is_mtp) na = 1, nl = 0;
+-    int S = m->ssm_d_state, conv_dim = 2 * m->ssm_n_group * S + m->ssm_dt_rank * S;
+-    {   // KV: only the first n_past rows of each layer are live (same max_ctx on both sides)
+-        const size_t row = (size_t)m->n_head_kv * m->head_dim, lay = (size_t)s->max_ctx * row, used = (size_t)s->n_past * row;
+-        for (int a = 0; a < na; a++) { memcpy(d->kc + a * lay, s->kc + a * lay, used * 2); memcpy(d->vc + a * lay, s->vc + a * lay, used * 2); }
+-    }
+-    if (!is_mtp && d->ik && s->ik) qsa_copy(m, d, s, na);
++int state_copy(const Model *m, State *d, const State *s, int is_mtp) {
++    if (d->max_ctx!=s->max_ctx || !state_copy_prefix(m,d,s,is_mtp)) return 0;
+     if (!is_mtp) {
+-        memcpy(d->gdn_state, s->gdn_state, (size_t)nl * m->ssm_dt_rank * S * S * 4);
+-        memcpy(d->conv_state, s->conv_state, (size_t)nl * (m->ssm_d_conv - 1) * conv_dim * 4);
+-        memcpy(d->ple_state, s->ple_state, (size_t)(m->ple_conv_k - 1) * m->ple_ngram * m->hc * m->n_embd * 4);
+-        memcpy(d->tok_hist, s->tok_hist, (size_t)(s->max_ctx + MAXT) * sizeof(int));
++        memcpy(d->tok_hist+s->n_past, s->tok_hist+s->n_past,
++               (size_t)(s->max_ctx+MAXT-s->n_past)*sizeof(int));
+         memcpy(d->h_out, s->h_out, (size_t)MAXT * m->hc * m->n_embd * 4);
+     }
+-    d->n_past = s->n_past; d->pending = 0; d->spec = 0;
+-}
++    return 1;
++}
+--- /dev/null
++++ b/build/nord/m53.h
+@@ -0,0 +1,118 @@
++// Included by forward.c. Only the target live state uses this layout.
++// K/V each have [layer][window + batch][head][256] FP16 elements.
++// History uses absolute row numbers. Preview is reused after each pool barrier.
++typedef struct { _Float16 scale; int8_t q[256]; } Row53;
++_Static_assert(sizeof(Row53)==258, "INT8 KV stride");
++
++static int init53(State *s, const Model *m, int na) {
++    const char *v = getenv("NFA_M53_FP16_WIN");
++    char *end;
++    long win = strtol(v ? v : "4096", &end, 10);
++    int ctx = s->max_ctx, heads = m->n_head_kv;
++    if (*end || win < 1 || win > INT32_MAX || m->head_dim != 256 ||
++        heads < 1 || heads > 2 || ctx < 1 || ctx > 131104 || na < 1) return -1;
++    if (win >= ctx) return 0; // no evictions possible
++    s->win53 = win;
++    s->stride53 = win + MAXT;
++    size_t lanes = (size_t)na * heads;
++    size_t fp = lanes * s->stride53 * 512;
++    size_t history = 2 * lanes * (ctx - win) * sizeof(Row53);
++    s->size53 = 2 * fp + history + 2 * heads * MAXT * sizeof(Row53);
++    void *base = mmap(NULL, s->size53, PROT_READ | PROT_WRITE,
++                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (base == MAP_FAILED) return -1;
++    s->kc = base;
++    s->vc = s->kc + fp / 2;
++    s->cold53 = (char *)base + 2 * fp;
++    s->preview53 = (char *)s->cold53 + history;
++    fprintf(stderr,"M53 ctx=%d win=%ld fp=%zu history=%zu mapping=%zu\n",
++            ctx, win, 2*fp, history, s->size53);
++    return 0;
++}
++
++static void pack53(Row53 *out, const uint16_t *in) {
++    uint16_t peak = 0;
++    for (int i=0; i<256; i++) {
++        uint16_t mag = in[i] & 0x7fff;
++        if (mag > peak) peak = mag;
++    }
++    // Nonfinite draft rows can enter a preview but cannot be committed.
++    if (!peak || peak >= 0x7c00) { memset(out,0,sizeof *out); return; }
++    _Float16 x[256];
++    memcpy(x,in,sizeof x);
++    out->scale = (_Float16)fmaxf(0x1p-24f,fp16_to_f32(peak)/127.f);
++    float scale = out->scale;
++    for (int i=0; i<256; i++) {
++        int q = (int)roundf((float)x[i]/scale);
++        out->q[i] = q > 127 ? 127 : q < -127 ? -127 : q;
++    }
++}
++
++static inline Row53 *cold53(const State *s, int ai, int p, int heads) {
++    return (Row53 *)s->cold53 + ((size_t)ai*(s->max_ctx-s->win53)+p)*2*heads;
++}
++
++static inline int slot53(const State *s, int p) {
++    return p < s->past53 ? p % s->win53 : s->win53 + (p-s->past53);
++}
++
++// During a batch, rows displaced by earlier tokens are still physically
++// in the ring (or in stage for tiny windows). Never evict for a draft.
++static void preview53(const State *s, int ai, int heads, int n) {
++    for (int t=0; t<n; t++) {
++        int p = s->past53 + t - s->win53;
++        if (p < 0) continue;
++        size_t offset = ((size_t)ai*s->stride53 + slot53(s,p))*heads*256;
++        Row53 *dst = (Row53 *)s->preview53 + t*2*heads;
++        for (int h=0; h<heads; h++) {
++            pack53(dst+h, s->kc+offset+h*256);
++            pack53(dst+heads+h, s->vc+offset+h*256);
++        }
++    }
++}
++
++static inline const Row53 *history53(const State *s, int ai, int p, int heads) {
++    int t = p + s->win53 - s->past53;
++    return t < 0 ? cold53(s,ai,p,heads) : (Row53 *)s->preview53 + t*2*heads;
++}
++
++static inline void unpack53(float *out, const Row53 *r) {
++    float scale = r->scale;
++#if defined(__aarch64__)
++    for (int i=0; i<256; i+=8) {
++        int16x8_t v = vmovl_s8(vld1_s8(r->q+i));
++        vst1q_f32(out+i, vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v))),scale));
++        vst1q_f32(out+i+4, vmulq_n_f32(vcvtq_f32_s32(vmovl_high_s16(v)),scale));
++    }
++#else
++    for (int i=0; i<256; i++) out[i] = r->q[i]*scale;
++#endif
++}
++
++static int commit53(const Model *m, State *s, int start, int n, int a) {
++    if (start != s->past53 || start < 0 || n<1 || n>MAXT ||
++        start > s->max_ctx-n || a<0 || a>n) return -1;
++    int na = m->n_layer-s->n_lin, heads = m->n_head_kv, row = heads*256;
++    // Check every accepted stream before changing even one ring slot.
++    for (int l=0; l<na; l++) {
++        size_t off = ((size_t)l*s->stride53+s->win53)*row;
++        for (int i=0; i<a*row; i++)
++            if ((s->kc[off+i]&0x7fff)>=0x7c00 || (s->vc[off+i]&0x7fff)>=0x7c00) return -1;
++    }
++    for (int l=0; l<na; l++) for (int t=0; t<a; t++) {
++        int p = start+t;
++        size_t base = (size_t)l*s->stride53;
++        size_t dst = (base+p%s->win53)*row, src = (base+s->win53+t)*row;
++        if (p>=s->win53) {
++            Row53 *old = cold53(s,l,p-s->win53,heads);
++            for (int h=0; h<heads; h++) {
++                pack53(old+h,s->kc+dst+h*256);
++                pack53(old+heads+h,s->vc+dst+h*256);
++            }
++        }
++        memcpy(s->kc+dst,s->kc+src,row*2);
++        memcpy(s->vc+dst,s->vc+src,row*2);
++    }
++    s->past53 += a;
++    return 0;
++}
+--- a/build/nord/main.c
++++ b/build/nord/main.c
+@@ -114,7 +114,9 @@
+     fprintf(stderr,"GGUF rope_dims=%d rope_base=%.9g qsa=%d idx_topk=%d\n",m.rope_dims,m.rope_base,m.qsa,m.idx_topk);
+     fprintf(stderr, "loaded in %.1fs, %d threads\n", now_sec() - t0, nth);
+     init52();
+-    State *st = flag52("NFA_M52A_RING",1) ? state_live52(&m,ctx) : state_new(&m,ctx);
++    State *st = (flag52("NFA_M52A_RING",1) || flag52("NFA_M53_INT8",0)) ?
++                state_live52(&m,ctx) : state_new(&m,ctx);
++    if (!st) return 1;
+     int ms = 0;
+     if (mtpf) { if (model_load_mtp(&m, mtpf, vocf)) return 1; ms = 1; }
+     nord_gpu_setup(&m);
+@@ -262,7 +264,8 @@
+         // So a long context costs its KV once, not twice.
+         int kv_clean = 0;
+         Snap *sn[2] = { &ps, &ss };
+-        int caps[2] = { ps_capacity(ctx), SNAPMAX };
++        int ss_limit = st->win53 && st->win53<SNAPMAX ? st->win53 : SNAPMAX;
++        int caps[2] = { ps_capacity(ctx), ss_limit };
+         for (int k = 0; k < 2; k++) sn[k]->cap = caps[k];
+         printf("R %d\n", V); fflush(stdout);
+         while (serve_line(&line, &linecap)) {
+@@ -301,12 +304,19 @@
+             nfa_parallel = !keep;
+             const char *how = keep ? "live" : "none";
+             if (!keep) {   // the longest snapshot that is a prefix of the request (and leaves at least one token to prefill)
++                // Once the ring moved past a snapshot's first hot row, its
++                // exact FP16 hot prefix is gone. Never restore it from INT8.
++                if (st->win53 && st->past53>st->win53) ps.len=0;
+                 state_reset(&m, st); if (dm) drafter_mtp_clear(dm);
+                 Snap *best = NULL;
+                 for (int k = 0; k < 2 && !nocache; k++) { Snap *x = sn[k]; if (x->len && x->len < n && (!x->nokv || (x->len <= kv_clean && prompt52(x->st,x->len))) && !memcmp(in, x->tok, (size_t)x->len * 4) && img_same(x->img, x->nimg, nord_img, nord_nimg, x->len) && (!best || x->len > best->len)) best = x; }
+                 if (snap_dir) best = snap_match(snap_dir, &m, dm, &ss, best, in, n);
+                 if (best && best->nokv && !state_copy_nokv(&m,st,best->st)) best=NULL;
+-                if (best) { if (!best->nokv) { state_copy_prefix(&m, st, best->st, 0); kv_clean = 0; }
++                if (best && !best->nokv) {
++                    if (!state_copy_prefix(&m,st,best->st,0)) best=NULL;
++                    kv_clean=0;
++                }
++                if (best) {
+                             if (dm) drafter_mtp_restore(dm, best->mt); keep = best->len; how = best == &ps ? "prompt" : "system";
+                             if (snap_dir && best == &ss) snap_free(&ss); }
+             }
+@@ -315,8 +325,9 @@
+             int As = -1, Ap = -1;
+             if (!nocache && strcmp(how, "live")) {
+                 if (stop >= 0) { int sp = 0; for (int i = 0; i < n && i < SNAPMAX; i++) if (in[i] == stop) { sp = i + 1 + (i + 1 < n && in[i + 1] == 198); break; }
+-                                 As = sp / NORD_MAXV * NORD_MAXV; if (As <= keep || As > SNAPMAX || As >= n) As = -1; }
+-                Ap = ps_point(n,keep,ps.cap);
++                                 As = sp / NORD_MAXV * NORD_MAXV; if (As <= keep || As > ss_limit || As >= n) As = -1; }
++                // A longer request would evict the start of this prefix before reuse.
++                if (!st->win53 || n<=st->win53) Ap = ps_point(n,keep,ps.cap);
+             }
+             pool_wide = 1;   // prefill + MTP catch-up may use the extra (NORD_PREFILL_CPUS) cores
+             double tp = now_sec(), tsnap = 0;
+@@ -338,7 +349,8 @@
+                                 (double)na * m.n_head_kv * m.head_dim * 4 / 1e3, (double)m.n_head_kv * m.head_dim * 4 / 1e3);
+                         }
+                     }
+-                    if (x->nokv) { if (!prompt52(st,i) || !state_copy_nokv(&m,x->st,st)) { x->len=0; continue; } kv_clean = st->n_past; } else state_copy_prefix(&m, x->st, st, 0);
++                    if (x->nokv) { if (!prompt52(st,i) || !state_copy_nokv(&m,x->st,st)) { x->len=0; continue; } kv_clean = st->n_past; }
++                    else if (!state_copy_prefix(&m,x->st,st,0)) { x->len=0; continue; }
+                     if (dm) { if (drafter_mtp_prefill(dm, in, i)) goto reset_request; x->mt = drafter_mtp_save(dm, x->mt, x->cap); }
+                     memcpy(x->tok, in, (size_t)i * 4); x->len = i;
+                     x->nimg = 0; for (int g = 0; g < nord_nimg; g++) if (nord_img[g].start < i) x->img[x->nimg++] = nord_img[g];
+@@ -424,7 +436,7 @@
+                 }
+                 if (attempt && pause) probe52.pauses++;
+                 if (dm && dm->observe(dm, ctxt + P0, st->h_out, P0, a)) goto reset_request;
+-                if (nd) spec_commit(&m, st, a);
++                if (nd && spec_commit(&m, st, a)) goto reset_request;
+                 publish52d(P0,nd+1,a,st->n_past);
+                 probe52.verify+=now_sec()-tv52;
+                 printf("T"); for (int i = len - a; i < len; i++) printf(" %d", ctxt[i]); printf("\n"); fflush(stdout);
+@@ -492,14 +504,16 @@
+         if (!lock_arena) { size_t lk = nord_lock_anon(); if (lk) fprintf(stderr, "mlocked %.2f GB anonymous\n", lk / 1e9); }
+         int tok0 = nord_argmax(logits, V);
+         printf("prompt %d tokens prefill %.2fs (%.2f tok/s, batch %d)%s | majflt %ld pswpin %ld MemAvailable %ld MB\n", np, tp, np / tp, batch, dm ? " incl. MTP catch-up" : "", majflt_now() - mf0, pswpin_now() - sw0, memavail_kb() / 1024);
+-        State *st0 = state_new(&m, ctx); state_copy(&m, st0, st, 0);
++        State *st0 = st->win53 ? state_live52(&m,ctx) : state_new(&m, ctx);
++        if (!st0) return 1;
++        if (!state_copy(&m, st0, st, 0)) return 1;
+         if (dm) dm->reset(dm);   // first call snapshots
+         static int *base; if (!base) base = malloc((size_t)(ngen + NORD_MAXT + 1) * sizeof(int)); int nbase = 0; double tbase = 0;
+         for (int ci = 0; ci < nc; ci++) {
+             pool_repin();
+             int K = CK[ci], mtpk = CM[ci];
+             Drafter *dn = drafter_ngram(maxng, CN[ci]);
+-            state_copy(&m, st, st0, 0);
++            if (!state_copy(&m, st, st0, 0)) return 1;
+             if (dm) { dm->reset(dm); drafter_mtp_set(dm, mtpk, CT[ci], CP[ci]); dm->t_draft = 0; dm->n_calls = 0; }
+             int len = np, tok = tok0; ctxt[len++] = tok; int ngot = 1, passes = 0, drafted = 0, accepted = 0, nmtp = 0, accmtp = 0, dmtp = 0;
+             int dep[NORD_MAXT] = { 0 }, depn[NORD_MAXT] = { 0 }, nh[NORD_MAXT + 1] = { 0 }, dsteps = 0;   // nh: passes by width N; dsteps: MTP draft steps
+@@ -536,7 +550,7 @@
+                 for (int i = 0; i < nd; i++) { depn[i]++; dep[i] += i < a - 1; }
+                 if (from_mtp) { nmtp++; dmtp += nd; accmtp += a - 1; }
+                 if (dm && dm->observe(dm, ctxt + P0, st->h_out, P0, a)) return 1;
+-                if (nd) spec_commit(&m, st, a);
++                if (nd && spec_commit(&m, st, a)) return 1;
+                 pT[4] += now_sec() - q4;
+             }
+             tg = now_sec() - tg;
+--- a/build/nord/model.c
++++ b/build/nord/model.c
+@@ -593,7 +593,9 @@
+     if (!s) return;
+     free(s->lin_idx); free(s->attn_idx);
+     free(s->gdn_state); free(s->conv_state); free(s->ple_state); free(s->tok_hist);
+-    free(s->kc); free(s->vc); free(s->ik); free(s->ikp);
++    if (s->size53) munmap(s->kc,s->size53);
++    else { free(s->kc); free(s->vc); }
++    free(s->ik); free(s->ikp);
+     free(s->gdn_buf); free(s->conv_save); free(s->conv_in);
+     free(s->ple_save); free(s->ple_norm); free(s->h_out);
+     free(s);
+@@ -616,6 +618,11 @@
+     long rc=syscall(__NR_mlock2, s->field, s->bytes.field, MLOCK_ONFAULT); \
+     fprintf(stderr,"MLOCK_ONFAULT %s %zu rc=%ld\n",#field,(size_t)s->bytes.field,rc); \
+ } } while (0)
++    if (s->size53) {
++        long rc = syscall(__NR_mlock2,s->kc,s->size53,MLOCK_ONFAULT);
++        if (rc) perror("MLOCK_ONFAULT m53");
++        fprintf(stderr,"MLOCK_ONFAULT m53 %zu rc=%ld\n",s->size53,rc);
++    }
+     ONFAULT(kc); ONFAULT(vc); ONFAULT(ik); ONFAULT(ikp);
+ #undef ONFAULT
+ #endif
+--- a/build/nord/nord.h
++++ b/build/nord/nord.h
+@@ -150,7 +150,7 @@
+     float *conv_state;   // [n_lin][3][conv_dim]  (oldest first)
+     float *ple_state;    // [hist][hc_dim]
+     int   *tok_hist;     // tokens seen (for PLE n-grams)
+-    uint16_t *kc, *vc;   // [n_attn][max_ctx][n_kv*hd] fp16
++    uint16_t *kc, *vc;   // FP16, layer stride in rows = win53 ? stride53 : max_ctx
+     uint16_t *ik, *ikp;  // QSA indexer keys, fp16: raw [n_attn][max_ctx][idx_dim], pooled [n_attn][max_ctx/qsa+1][idx_dim]
+     int *lin_idx, *attn_idx;
+     // speculative verification
+@@ -162,6 +162,9 @@
+         size_t gdn_buf, conv_save, conv_in, ple_save, ple_norm, h_out;
+     } bytes;
+     int ik_ring;    // 0 for original state/snapshot layout
++    int win53, stride53, past53; // zero window selects the B6 layout
++    size_t size53;
++    void *cold53, *preview53;
+ } State;
+ State *state_live52(const Model *m, int max_ctx);
+ 
+@@ -181,14 +184,15 @@
+ void state_reset(const Model *m, State *s);
+ // run N tokens at positions n_past.. ; logits_out: [N][n_vocab] (all) or NULL; returns 0 ok
+ int  forward(Model *m, State *s, const int *tokens, int N, float *logits, bool all_logits);
+-void spec_commit(const Model *m, State *st, int a);
+-void state_copy(const Model *m, State *d, const State *s, int is_mtp);
++int spec_commit(const Model *m, State *st, int a);
++// Copy functions return 0 on incompatible source and destination layouts.
++int state_copy(const Model *m, State *d, const State *s, int is_mtp);
+ size_t nord_lock_anon(void);
+ static inline int prompt52(const State *s,int n) {
+     return s && n>0 && n%NORD_MAXV==0 && n%4==0 && n==s->n_past && !s->pending && !s->spec;
+ }
+ int state_copy_nokv(const Model *m, State *d, const State *s);   // all but the KV rows
+-void state_copy_prefix(const Model *m, State *d, const State *s, int is_mtp);   // different max_ctx ok, copies n_past rows
++int state_copy_prefix(const Model *m, State *d, const State *s, int is_mtp);   // different max_ctx ok, copies n_past rows
+ int  model_load_mtp(Model *m, const char *path, const char *vocab_path);
+ State *mtp_state_new(const Model *m, int max_ctx);
+ // MTP block for N tokens at positions pos0..: pairs (h[t], tokens[t]); writes h_out[t]; returns argmax draft of the last row
+--- a/build/nord/snap.h
++++ b/build/nord/snap.h
+@@ -245,6 +245,7 @@
+         SnapHeader next;
+         FILE *f = snap_probe(candidate, m, dm != NULL, in, n, min_len, &next);
+         if (!f) continue;
++        if (next.snap_len > ss->cap) { fclose(f); continue; }
+         if (chosen) fclose(chosen);
+         chosen = f;
+         h = next;
