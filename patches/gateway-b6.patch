@@ -1,0 +1,620 @@
+--- a/nordchat.c
++++ b/nordchat.c
+@@ -15,0 +16,2 @@
++#include <glob.h>
++#include <limits.h>
+@@ -16,0 +19 @@
++#include <poll.h>
+@@ -28,0 +32,26 @@
++#include <sys/vfs.h>
++#include <dirent.h>
++#ifndef PRIVATE_DIR
++#define PRIVATE_DIR "/dev/shm/qwen4-private"
++#endif
++#ifndef PHOTO_TTL
++#define PHOTO_TTL 1800
++#endif
++static void clear_memo(void);
++static int ram_ok(void) {
++    struct statfs fs; struct stat st;
++    return !lstat(PRIVATE_DIR,&st) && S_ISDIR(st.st_mode) && !(st.st_mode&077)
++        && st.st_uid==geteuid() && !statfs(PRIVATE_DIR,&fs) && fs.f_type==0x01021994;
++}
++static void sweep_files(const char *base) {
++    DIR *d=opendir(base); if (!d) return;
++    struct dirent *e;
++    time_t cutoff=time(NULL)-PHOTO_TTL;
++    while ((e=readdir(d))) {
++        struct stat st;
++        if (!fstatat(dirfd(d),e->d_name,&st,AT_SYMLINK_NOFOLLOW) &&
++            S_ISREG(st.st_mode) && st.st_mtime<=cutoff)
++            unlinkat(dirfd(d),e->d_name,0);
++    }
++    closedir(d);
++}
+@@ -31 +60 @@
+-static int n_ctx = 32768;   // tokens per conversation: -c/--ctx N, start with the --ctx the engine runs with (chat.sh passes CTX from engine.args)
++static int n_ctx = 65536;   // tokens per conversation: -c/--ctx N, start with the --ctx the engine runs with (chat.sh passes CTX from engine.args)
+@@ -33 +62,5 @@
+-static pid_t res_pid = 0; static int res_in = -1; static FILE *res_out = NULL;
++static long idle_unload_sec = 1800;
++static double last_active_s;
++static _Atomic pid_t res_pid = 0; static int res_in = -1;
++typedef struct { int fd; size_t pos, len; char buf[4096]; } EnginePipe;
++static EnginePipe res_out = { .fd = -1 };
+@@ -36,0 +70,53 @@
++// Request state protected by eng_mu. An empty saved value means no write succeeded.
++static struct { char path[PATH_MAX], saved[64]; } perf_policy[3];
++
++static void perf_boost_begin(void) {
++    const char *enabled = getenv("NORDCHAT_DYNAMIC_PERF");
++    if (enabled && !strcmp(enabled, "0")) return;
++
++    const char *limit = getenv("NORDCHAT_THERMAL_MAX_MC");
++    long max_mc = limit && *limit ? strtol(limit, NULL, 10) : 78000;
++    glob_t zones = {0};
++    glob("/sys/class/thermal/thermal_zone*/temp", 0, NULL, &zones);
++    for (size_t i = 0; i < zones.gl_pathc; i++) {
++        FILE *f = fopen(zones.gl_pathv[i], "re");
++        if (!f) continue;
++        long temp;
++        int hot = fscanf(f, "%ld", &temp) == 1 && temp >= max_mc && temp < 120000;
++        fclose(f);
++        if (hot) { globfree(&zones); return; }
++    }
++    globfree(&zones);
++
++    const char *base = getenv("NORDCHAT_CPUFREQ_DIR");
++    if (!base || !*base) base = "/sys/devices/system/cpu/cpufreq";
++    const int policies[] = {0, 4, 7};
++    for (int i = 0; i < 3; i++) {
++        char *path = perf_policy[i].path;
++        int n = snprintf(path, PATH_MAX, "%s/policy%d/scaling_governor", base, policies[i]);
++        if (n < 0 || n >= PATH_MAX) continue;
++        char gov[63] = "";
++        FILE *f = fopen(path, "re");
++        if (f) {
++            if (fgets(gov, sizeof gov, f)) gov[strcspn(gov, "\r\n")] = 0;
++            fclose(f);
++        }
++        int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
++        if (fd < 0) continue;
++        if (write(fd, "performance\n", 12) == 12)
++            snprintf(perf_policy[i].saved, sizeof perf_policy[i].saved, "%s\n",
++                     *gov && strcmp(gov, "performance") ? gov : "sugov_ext");
++        close(fd);
++    }
++}
++
++static void perf_boost_end(void) {
++    for (int i = 0; i < 3; i++) {
++        char *saved = perf_policy[i].saved;
++        if (!*saved) continue;
++        int fd = open(perf_policy[i].path, O_WRONLY | O_TRUNC | O_CLOEXEC);
++        if (fd >= 0) { write(fd, saved, strlen(saved)); close(fd); }
++        *saved = 0;
++    }
++}
++
+@@ -231 +317 @@
+-    char path[512]; snprintf(path, sizeof path, "%s/%s", dir, name);
++    char path[512]; snprintf(path, sizeof path, "%s/%s", !strcmp(name,"last-photo") ? PRIVATE_DIR : dir, name);
+@@ -234 +320 @@
+-    char h[512]; snprintf(h, sizeof h, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lld\r\n%sCache-Control: no-cache\r\nConnection: close\r\n\r\n",
++    char h[512]; snprintf(h, sizeof h, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lld\r\n%sCache-Control: no-store\r\nConnection: close\r\n\r\n",
+@@ -265 +351,32 @@
+-    res_pid = 0; if (res_in >= 0) close(res_in); res_in = -1; if (res_out) fclose(res_out); res_out = NULL;
++    res_pid = 0; if (res_in >= 0) close(res_in); res_in = -1;
++    if (res_out.fd >= 0) close(res_out.fd);
++    res_out = (EnginePipe){ .fd = -1 };
++}
++// Caller holds eng_mu. A reaped PID must not be signalled again.
++static int resident_alive(void) {
++    if (res_pid <= 0) return 0;
++    pid_t rc;
++    do { rc = waitpid(res_pid, NULL, WNOHANG); } while (rc < 0 && errno == EINTR);
++    if (!rc) return 1;
++    res_pid = 0;
++    res_kill();
++    return 0;
++}
++static void *idle_watchdog(void *unused) {
++    (void)unused;
++    unsigned interval = idle_unload_sec >= 10 ? 5 : idle_unload_sec < 2 ? 1 : idle_unload_sec / 2;
++    for (;;) {
++        sleep(interval);
++        if (pthread_mutex_trylock(&eng_mu) != 0) continue;
++        sweep_files(PRIVATE_DIR);
++        sweep_files(PRIVATE_DIR "/img");
++        if (now()-last_active_s>=PHOTO_TTL) clear_memo();
++        if (idle_unload_sec>0 && resident_alive()) {
++            double idle = now() - last_active_s;
++            if (idle >= idle_unload_sec) {
++                res_kill();
++                fprintf(stderr, "[idle] unloaded resident nord after %.0fs inactivity\n", idle);
++            }
++        }
++        pthread_mutex_unlock(&eng_mu);
++    }
+@@ -271,2 +388,2 @@
+-typedef struct { int fd; int (*on_toks)(void *, const int *, int); int (*on_status)(void *, const char *); int (*on_prefill)(void *, int, int, double); void *u;
+-                 int ngen, passes, drafted, accepted, n_reused; double prefill_s, decode_s, load_s; char err[256]; } Run;
++typedef struct { int fd; int sse; int part; int (*on_toks)(void *, const int *, int); int (*on_status)(void *, const char *); int (*on_prefill)(void *, int, int, double); void *u;
++                 int cancel_sent, ngen, passes, drafted, accepted, n_reused; double prefill_s, decode_s, load_s; char err[256]; } Run;
+@@ -273,0 +391,48 @@
++// A single HTTP request per connection. Discard any extra bytes after
++// Content-Length so POLLIN cannot spin. The next recv can then see EOF.
++static int disconnected(int fd, short events) {
++    if (events & (POLLHUP | POLLERR | POLLNVAL | POLLRDHUP)) return 1;
++    if (!(events & POLLIN)) return 0;
++    char extra[1024];
++    ssize_t n = recv(fd, extra, sizeof extra, MSG_DONTWAIT);
++    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
++}
++// active only between G and D. While draining, keep eng_mu and stop polling HTTP.
++static int engine_line(EnginePipe *out, char *line, size_t cap, Run *r, int *gone, int timeout, int active) {
++    size_t used = 0;
++    while (used < cap - 1) {
++        if (!used || out->pos == out->len) {
++            int empty = out->pos == out->len;
++            int keepalive = r->sse && !*gone && timeout > 0;
++            struct pollfd p[] = {
++                { .fd = out->fd, .events = POLLIN },
++                { .fd = *gone ? -1 : r->fd, .events = POLLIN | POLLRDHUP }
++            };
++            // Callback failures must send X before the next blocking wait.
++            int notify = active && *gone && !r->cancel_sent;
++            int ready = poll(p, 2, !empty || notify ? 0 : keepalive ? timeout : -1);
++            if (ready < 0 && errno == EINTR) continue;
++            if (ready < 0) return 0;
++            if (disconnected(r->fd, p[1].revents) ||
++                (!ready && empty && keepalive && wstr(r->fd, ": keepalive\n\n"))) *gone = 1;
++            if (active && *gone && !r->cancel_sent) {
++                if (wall(res_in, "X\n", 2)) return 0;
++                r->cancel_sent = 1;
++                fprintf(stderr, "cancel: X gen=%d mono=%.6f\n", r->ngen, now());
++            }
++            if (empty && !p[0].revents) continue;
++        }
++        if (out->pos == out->len) {
++            ssize_t n = read(out->fd, out->buf, sizeof out->buf);
++            if (n < 0 && errno == EINTR) continue;
++            if (n <= 0) break;
++            out->pos = 0;
++            out->len = n;
++        }
++        char c = out->buf[out->pos++];
++        if (c == '\n') { line[used] = 0; return 1; }
++        line[used++] = c;
++    }
++    line[used] = 0;
++    return used != 0;
++}
+@@ -275 +440,3 @@
+-    char line[65536]; int gone = 0, told = 0;
++    char line[65536]; int gone = 0, got;
++    const char *ms = getenv("NORDCHAT_KEEPALIVE_MS");
++    int timeout = ms ? atoi(ms) : 5000;
+@@ -277,2 +444,2 @@
+-        if (res_pid <= 0 || waitpid(res_pid, NULL, WNOHANG) != 0) {
+-            res_kill(); r->on_status(r->u, "loading the model (resident engine)");
++        if (!resident_alive()) {
++            r->on_status(r->u, "loading the model (resident engine)");
+@@ -280,3 +447,8 @@
+-            char *argv[] = { sh, scr, "--serve", NULL }; int of; double t0 = now();
+-            res_pid = spawn(argv, &res_in, &of); res_out = fdopen(of, "r");
+-            while (fgets(line, sizeof line, res_out)) { line[strcspn(line, "\n")] = 0; if (line[0] == 'R' && line[1] == ' ') break; if (line[0] == 'E' && line[1] == ' ') snprintf(r->err, sizeof r->err, "%s", line + 2); }
++            char *argv[] = { sh, scr, "--serve", NULL }; double t0 = now();
++            res_pid = spawn(argv, &res_in, &res_out.fd);
++            last_active_s = now();
++            if (res_pid < 0) { res_kill(); snprintf(r->err, sizeof r->err, "cannot start engine"); return -1; }
++            while ((got = engine_line(&res_out, line, sizeof line, r, &gone, timeout, 0))) {
++                if (line[0] == 'R' && line[1] == ' ') break;
++                if (line[0] == 'E' && line[1] == ' ') snprintf(r->err, sizeof r->err, "%s", line + 2);
++            }
+@@ -284 +456 @@
+-            if (feof(res_out)) { if (!r->err[0]) snprintf(r->err, sizeof r->err, "engine exited while loading"); res_kill(); return -1; }
++            if (!got) { if (!r->err[0]) snprintf(r->err, sizeof r->err, "engine exited while loading"); res_kill(); return -1; }
+@@ -285,0 +458 @@
++        if (gone) return -2;
+@@ -290 +463 @@
+-        free(req); wcast_ids('Q', ids, n);
++        free(req); if(r->part!=2)wcast_ids('Q', ids, n);
+@@ -292,3 +465,2 @@
+-        while (fgets(line, sizeof line, res_out)) {
+-            line[strcspn(line, "\n")] = 0;
+-            if (line[0] == 'P' && line[1] == ' ') { int np = n; sscanf(line + 2, "%d %d %lf", &np, &r->n_reused, &r->prefill_s); if (r->on_prefill && !gone && r->on_prefill(r->u, np, r->n_reused, r->prefill_s)) gone = 1; { char wb[96]; snprintf(wb, sizeof wb, "P %d %d %.2f", np, r->n_reused, r->prefill_s); wcast(wb); } }
++        while ((got = engine_line(&res_out, line, sizeof line, r, &gone, timeout, 1))) {
++            if (line[0] == 'P' && line[1] == ' ') { int np = n; sscanf(line + 2, "%d %d %lf", &np, &r->n_reused, &r->prefill_s); if (r->on_prefill && !gone && r->on_prefill(r->u, np, r->n_reused, r->prefill_s)) gone = 1; if(r->part!=2){ char wb[96]; snprintf(wb, sizeof wb, "P %d %d %.2f", np, r->n_reused, r->prefill_s); wcast(wb); } }
+@@ -297,2 +469,5 @@
+-            if (gone && !told) { told = 1; wall(res_in, "X\n", 2); }   // client left: tell the engine to stop this reply
+-            if (line[0] == 'D' && line[1] == ' ') { int ng; sscanf(line + 2, "%d %lf %d %d %d", &ng, &r->decode_s, &r->passes, &r->drafted, &r->accepted); { char wb[128]; snprintf(wb, sizeof wb, "D %d %.2f %d", r->ngen, r->decode_s, r->passes); wcast(wb); } break; }
++            if (!strncmp(line, "serve: prefill ", 15) || !strncmp(line, "serve: cancel ", 14))
++                fprintf(stderr, "%s\n", line);
++            if (r->cancel_sent && !strncmp(line, "D ", 2))
++                fprintf(stderr, "cancel: drained %s mono=%.6f\n", line, now());
++            if (line[0] == 'D' && line[1] == ' ') { int ng; sscanf(line + 2, "%d %lf %d %d %d", &ng, &r->decode_s, &r->passes, &r->drafted, &r->accepted); if(!r->part){ char wb[128]; snprintf(wb, sizeof wb, "D %d %.2f %d", r->ngen, r->decode_s, r->passes); wcast(wb); } break; }
+@@ -300 +475 @@
+-        if (feof(res_out)) { res_kill(); snprintf(r->err, sizeof r->err, "engine exited"); return -1; }
++        if (!got) { res_kill(); snprintf(r->err, sizeof r->err, "engine exited"); return -1; }
+@@ -305 +480 @@
+-    char pf[512]; snprintf(pf, sizeof pf, "%s/prompt.txt", dir);
++    char pf[512]; snprintf(pf, sizeof pf, "%s/prompt.txt", PRIVATE_DIR);
+@@ -309,2 +484,4 @@
+-    char *argv[] = { sh, scr, pf, mx, NULL }; int of; double t0 = now();
+-    pid_t p = spawn(argv, NULL, &of); FILE *out = fdopen(of, "r");
++    char *argv[] = { sh, scr, pf, mx, NULL }; double t0 = now();
++    EnginePipe out = { .fd = -1 };
++    pid_t p = spawn(argv, NULL, &out.fd);
++    if (p < 0) { unlink(pf); if (out.fd >= 0) close(out.fd); snprintf(r->err, sizeof r->err, "cannot start engine"); return -1; }
+@@ -313,2 +490,3 @@
+-    while (fgets(line, sizeof line, out)) {
+-        line[strcspn(line, "\n")] = 0; double x; int a, b, c, d; char *q;
++    while (engine_line(&out, line, sizeof line, r, &gone, timeout, 0)) {
++        if (gone) continue;
++        double x; int a, b, c, d; char *q;
+@@ -324 +502 @@
+-    fclose(out); int stt = 0; waitpid(p, &stt, 0); (void)t0;
++    close(out.fd); int stt = 0; waitpid(p, &stt, 0); unlink(pf); (void)t0;
+@@ -357 +535,8 @@
+-    { char lp[600]; snprintf(lp, sizeof lp, "%s/last-photo", dir); FILE *lf = fopen(lp, "wb"); if (lf) { fwrite(bytes, 1, n, lf); fclose(lf); } wcast("S photo"); }   // on-phone screen shows the picture
++    if (!ram_ok()) { free(bytes); snprintf(err,errn,"private RAM unavailable"); return -1; }
++    FILE *photo=fopen(PRIVATE_DIR "/photo.tmp","wb");
++    int saved=photo && fwrite(bytes,1,n,photo)==n;
++    if (photo && fclose(photo)) saved=0;
++    if (!saved || rename(PRIVATE_DIR "/photo.tmp",PRIVATE_DIR "/last-photo")) {
++        unlink(PRIVATE_DIR "/photo.tmp"); free(bytes); snprintf(err,errn,"photo cache error"); return -1;
++    }
++    wcast("S photo");
+@@ -360 +545 @@
+-    char d[512]; snprintf(d, sizeof d, "%s/img", dir); mkdir(d, 0755);
++    char d[512]; snprintf(d, sizeof d, "%s/img", PRIVATE_DIR); mkdir(d, 0700);
+@@ -363 +548 @@
+-    if (f && fread(hd, 4, 4, f) == 4 && hd[0] == 0x3145564e) { fclose(f); free(bytes); g->nx = hd[1]; g->ny = hd[2]; g->cached = 1; return 0; }
++    if (f && fread(hd, 4, 4, f) == 4 && hd[0] == 0x3145564e) { fclose(f); free(bytes); g->nx = hd[1]; g->ny = hd[2]; utimensat(AT_FDCWD,g->path,NULL,0); g->cached = 1; return 0; }
+@@ -380 +565 @@
+-    fprintf(stderr, "image %016llx: %dx%d tokens, encoded in %.2fs\n", h, g->nx, g->ny, g->enc_s);
++    fprintf(stderr, "image: %dx%d tokens, encoded in %.2fs\n", g->nx, g->ny, g->enc_s);
+@@ -388,0 +574,4 @@
++static void clear_memo(void) {
++    for(int i=0;i<16;i++){free(memo[i].text); free(memo[i].ids);}
++    memset(memo,0,sizeof memo); memo_i=0;
++}
+@@ -414 +603 @@
+-// Qwen4 template, thinking off (same layout the benches use): <|im_start|>role\n...<|im_end|>\n ... <|im_start|>assistant\n<think>\n\n</think>\n\n
++// Qwen4 thinking off: <|im_start|>assistant\n<think></think>
+@@ -474 +663 @@
+-    size_t cl = t - all; while (cl && (all[cl - 1] == '\n' || all[cl - 1] == ' ')) cl--; *content_len = cl;
++    size_t cl = t - all; while (cl && (all[cl - 1] == '\n' || all[cl - 1] == ' ')) cl--;
+@@ -477 +666,2 @@
+-        p += 11; const char *end = strstr(p, "</tool_call>"); size_t len = end ? (size_t)(end - p) : strlen(p);
++        p += 11; const char *end = strstr(p, "</tool_call>"); if (!end) return 0;
++        size_t len = end - p;
+@@ -479,3 +669,7 @@
+-        char *f = strstr(blk, "<function=");
+-        if (f) {
+-            f += 10; char *gt = strchr(f, '>'); if (gt) { size_t k = gt - f; if (k > 255) k = 255; memcpy(name, f, k); name[k] = 0; }
++        if (strstr(blk, "<tool_call>")) goto invalid_call;
++        const char *f = jws(blk);
++        if (!strncmp(f, "<function=", 10)) {
++            f += 10;
++            size_t k = strcspn(f, "<> \t\r\n=");
++            if (!k || k >= sizeof name || f[k] != '>') goto invalid_call;
++            memcpy(name, f, k);
+@@ -483,3 +677,10 @@
+-            for (char *q = blk; (q = strstr(q, "<parameter=")); ) {
+-                q += 11; char *g2 = strchr(q, '>'); if (!g2) break;
+-                char *pe = strstr(g2 + 1, "</parameter>"); char *v0 = g2 + 1, *v1 = pe ? pe : v0 + strlen(v0);
++            const char *q = jws(f + k + 1);
++            while (!strncmp(q, "<parameter=", 11)) {
++                q += 11;
++                const char *g2 = q + strcspn(q, "<> \t\r\n=");
++                if (g2 == q || *g2 != '>') goto invalid_call;
++                const char *v0 = g2 + 1, *pe = strstr(v0, "</parameter>");
++                if (!pe) goto invalid_call;
++                const char *nested = strstr(v0, "<parameter=");
++                if (nested && nested < pe) goto invalid_call;
++                const char *v1 = pe;
+@@ -490 +691 @@
+-                q = pe ? pe + 12 : v1;
++                q = jws(pe + 12);
+@@ -491,0 +693 @@
++            if (strncmp(q, "</function>", 11) || *jws(q + 11)) goto invalid_call;
+@@ -499 +701,2 @@
+-        if (name[0]) {
++        if (!name[0]) goto invalid_call;
++        {
+@@ -507 +710,5 @@
+-        p = end ? end + 12 : p + len;
++        p = end + 12;
++        continue;
++    invalid_call:
++        free(args.s); free(blk);
++        return 0;
+@@ -508,0 +716 @@
++    *content_len = cl;
+@@ -511 +719,40 @@
+-static int g_think;   // request asked for thinking (chat_template_kwargs.enable_thinking or enable_thinking)
++enum { AGENT_RULES_MAX = 16384 };
++static int agent_mode(void) {
++    char p[512];
++    int len = snprintf(p, sizeof p, "%s/agent_mode", dir);
++    return len >= 0 && len < (int)sizeof p && access(p, F_OK) == 0;
++}
++static char *load_agent_rules(void) {
++    if (!agent_mode()) return NULL;
++    char p[512];
++    int len = snprintf(p, sizeof p, "%s/agent_rules.txt", dir);
++    if (len < 0 || len >= (int)sizeof p) return NULL;
++    FILE *f = fopen(p, "rb");
++    if (!f) return NULL;
++    char *rules = malloc(AGENT_RULES_MAX + 1);
++    if (!rules) { fclose(f); return NULL; }
++    size_t n = fread(rules, 1, AGENT_RULES_MAX, f);
++    if (ferror(f)) n = 0;
++    fclose(f);
++    rules[n] = 0;
++    n = strlen(rules);
++    while (n && strchr(" \t\r\n", rules[n - 1])) rules[--n] = 0;
++    if (!n) { free(rules); return NULL; }
++    return rules;
++}
++
++static _Thread_local int g_think;
++#include "focus.h"
++   // request asked for thinking (chat_template_kwargs.enable_thinking or enable_thinking)
++static int loopguard_repeat(J *prev, J *last) {
++    const char *flag = getenv("NFA_LOOPGUARD");
++    if (flag && !strcmp(flag, "0")) return 0;
++    if (!prev || prev->type != 4 || !prev->kid || !last || last->type != 4 || !last->kid) return 0;
++    Sb a = {0}, b = {0};
++    render_calls(&a, prev);
++    render_calls(&b, last);
++    int same = a.n == b.n && !memcmp(a.s, b.s, a.n);
++    free(a.s);
++    free(b.s);
++    return same;
++}
+@@ -513 +760,2 @@
+-    int n = 0; static const int nl = 198; (void)cap; *nimg = 0;
++    int n = prefix(ids); static const int nl = 198; (void)cap; *nimg = 0;
++    J *prev_calls = NULL, *last_calls = NULL, *since_user = NULL;
+@@ -515,2 +763,15 @@
+-    if (tt) { J *r0 = msgs && msgs->kid ? jget(msgs->kid, "role") : NULL;   // no system message: the tools get a system turn of their own
+-        if (!(r0 && r0->type == 3 && (!strcmp(r0->s, "system") || !strcmp(r0->s, "developer")))) { ids[n++] = IM_START; n = push_text(ids, n, "system"); ids[n++] = nl; n = push_text(ids, n, tt); ids[n++] = IM_END; ids[n++] = nl; first = 0; } }
++    char *rules = load_agent_rules();
++    if (rules) cap += AGENT_RULES_MAX + 8;   // extra space reserved by caller
++    if (rules || tt) {
++        J *r0 = msgs && msgs->kid ? jget(msgs->kid, "role") : NULL;
++        if (!(r0 && r0->type == 3 && (!strcmp(r0->s, "system") || !strcmp(r0->s, "developer")))) {
++            ids[n++] = IM_START; n = push_text(ids, n, "system"); ids[n++] = nl;
++            if (rules) {
++                n = push_text(ids, n, rules);
++                free(rules); rules = NULL;
++                if (tt) ids[n++] = 271;
++            }
++            if (tt) n = push_text(ids, n, tt);
++            ids[n++] = IM_END; ids[n++] = nl; first = 0;
++        }
++    }
+@@ -521 +782,2 @@
+-        if (tt && first && !strcmp(role, "system")) { size_t a = strlen(txt), b2 = strlen(tt); txt = realloc(txt, a + b2 + 3); if (a) { memcpy(txt + a, "\n\n", 2); a += 2; } memcpy(txt + a, tt, b2 + 1); }
++        int inject = rules != NULL;
++        if (!inject && tt && first && !strcmp(role, "system")) { size_t a = strlen(txt), b2 = strlen(tt); txt = realloc(txt, a + b2 + 3); if (a) { memcpy(txt + a, "\n\n", 2); a += 2; } memcpy(txt + a, tt, b2 + 1); }
+@@ -523,0 +786,5 @@
++        if (!strcmp(role, "user")) since_user = NULL;
++        if (!strcmp(role, "assistant")) {
++            prev_calls = since_user;
++            since_user = last_calls = calls;   // even a plain assistant breaks the pair
++        }
+@@ -527 +793,0 @@
+-        if (!strcmp(role, "tool")) { size_t a = strlen(txt); txt = realloc(txt, a + 2); txt[a] = '\n'; txt[a + 1] = 0; }
+@@ -528,0 +795,5 @@
++        if (inject) {
++            n = push_text(ids, n, rules);
++            free(rules); rules = NULL;
++            ids[n++] = 271;   // \n\n
++        }
+@@ -531 +802 @@
+-            ids[n++] = 248068; ids[n++] = 271; ids[n++] = 248069; ids[n++] = 271;   // <think>\n\n</think>\n\n
++            ids[n++] = 248068; ids[n++] = 248069;   // <think></think>
+@@ -542 +813 @@
+-                    if (*nimg >= MAXIMG) { snprintf(err, errn, "at most %d pictures per conversation", MAXIMG); free(txt); return -1; }
++                    if (*nimg >= MAXIMG) { snprintf(err, errn, "at most %d pictures per conversation", MAXIMG); free(tt); free(txt); return -1; }
+@@ -544,2 +815,2 @@
+-                    if (img_prepare(p, g, err, errn)) { free(txt); return -1; }
+-                    if (n + g->nx * g->ny + 2 + 4096 > cap) { snprintf(err, errn, "picture does not fit"); free(txt); return -1; }
++                    if (img_prepare(p, g, err, errn)) { free(tt); free(txt); return -1; }
++                    if (n + g->nx * g->ny + 2 + 4096 > cap) { snprintf(err, errn, "picture does not fit"); free(tt); free(txt); return -1; }
+@@ -550,0 +822,19 @@
++        if (!strcmp(role, "tool")) {
++            if (!m->next && loopguard_repeat(prev_calls, last_calls)) {
++                static const char note[] = "\n[系统提醒：你已连续两次执行完全相同的工具调用且结果已返回，禁止再重复调用该命令，请直接基于上方已有结果进入下一步。]";
++                int extra[sizeof note];
++                int count = encode(note, extra);
++                // Tool newline + IM_END + newline, then at most five generation IDs.
++                if (cap - n < count + 8) {
++                    snprintf(err, errn, "loopguard reminder does not fit");
++                    free(tt); free(txt); return -1;
++                }
++                memcpy(ids + n, extra, count * sizeof *extra);
++                n += count;
++            }
++            ids[n++] = 198;   // separate protocol newline
++        }
++        if (inject && tt) {
++            if (*txt || *nimg) ids[n++] = 271;
++            n = push_text(ids, n, tt);
++        }
+@@ -555,2 +845,2 @@
+-    if (g_think) ids[n++] = nl;                                  // <think>\n : the model thinks, then closes </think>
+-    else { ids[n++] = 271; ids[n++] = 248069; ids[n++] = 271; }   // <think>\n\n</think>\n\n : thinking off
++    if (g_think) { if(!strcmp(focus.effort,"legacy"))ids[n++]=nl; }                                  // <think>\n : the model thinks, then closes </think>
++    else ids[n++] = 248069;   // thinking off
+@@ -561 +851 @@
+-typedef struct { int fd, stream, nout; size_t sent; int intool; unsigned char pend[8]; int npend; char *all; size_t alen, acap; int *gen; int ngen; long created; double t0, tfirst; } Oai;
++typedef struct { int fd, stream, nout, hidden, hidden_count, forced, *record, room; double heartbeat; size_t sent; int intool; unsigned char pend[8]; int npend; char *all; size_t alen, acap; int *gen; int ngen; long created; double t0, tfirst; } Oai;
+@@ -563 +853 @@
+-    char *b = malloc(strlen(delta_json) + 1024);
++    char *b = malloc(strlen(delta_json) + (extra?strlen(extra):0) + 1024);
+@@ -570,0 +861,8 @@
++    if(o->record){
++        if(k>o->room)return 1;
++        memcpy(o->record,t,sizeof(int)*k);o->record+=k;o->room-=k;
++    }
++    if(o->stream && o->hidden && now()-o->heartbeat>5){
++        o->heartbeat=now();
++        if(wstr(o->fd,": keepalive\n\n"))return 1;
++    }
+@@ -572,0 +871,5 @@
++        if(o->hidden && t[i]!=IM_END && t[i]!=248044){
++            o->hidden_count++;
++            if(t[i]==248069)o->hidden=0;
++            continue;
++        }
+@@ -594,0 +898,39 @@
++// Give the answer a guaranteed share of the output budget. The second
++// engine call continues the same request using the resident prefix.
++static int first_limit(Oai *o,int max) {
++    if(!o->hidden || max<16)return max;
++    int cap=!strcmp(focus.effort,"low")?512:!strcmp(focus.effort,"high")?1536:3072;
++    int share=max/(!strcmp(focus.effort,"low")?3:2);
++    return share<cap?share:cap;
++}
++static int completion_run(Run *r, Oai *o, int *ids,int n,int max,Img *img,int nimg){
++    int limit=first_limit(o,max);
++    if (limit==max || !has_serve())return engine_run(r,ids,n,max,img,nimg);
++    int *context=malloc((size_t)(n+limit+3)*sizeof(int));
++    if(!context){snprintf(r->err,sizeof r->err,"context allocation");return -1;}
++    memcpy(context,ids,n*sizeof(int));
++    r->part=1;
++    o->record=context+n;
++    o->room=limit;
++    int rc=engine_run(r,ids,n,limit,img,nimg);
++    o->record=NULL;
++    int used=r->ngen;
++    if(rc==0 && used>0 && used<=limit && o->room==limit-used &&
++       (o->hidden || (used==limit && context[n+used-1]!=IM_END && context[n+used-1]!=248044))){
++        int pos=n+used;
++        if(o->hidden){
++            if(context[pos-1]==IM_END || context[pos-1]==248044)pos--;
++            context[pos++]=271;context[pos++]=248069;context[pos++]=271;
++            o->hidden=0;o->forced=1;
++        }
++        Run next={.part=2,.fd=r->fd,.sse=r->sse,.on_toks=r->on_toks,.on_status=r->on_status,.u=o};
++        rc=engine_run(&next,context,pos,max-used-3*o->forced,img,nimg);
++        r->ngen+=next.ngen;r->passes+=next.passes;r->drafted+=next.drafted;r->accepted+=next.accepted;
++        r->load_s+=next.load_s;r->prefill_s+=next.prefill_s;r->decode_s+=next.decode_s;
++        if(rc==-1)snprintf(r->err,sizeof r->err,"%s",next.err);
++    }
++    free(context);
++    char wb[128];snprintf(wb,sizeof wb,"D %d %.2f %d",r->ngen,r->decode_s,r->passes);wcast(wb);
++    return rc;
++}
++
+@@ -601,3 +943,11 @@
+-    int cap = strlen(body) + 4096 + MAXIMG * 4096; int *ids = malloc(4 * cap); Img img[MAXIMG]; int nimg = 0; char ierr[400] = "";
+-    { J *kw = jget(req, "chat_template_kwargs"), *et = kw ? jget(kw, "enable_thinking") : NULL; if (!et) et = jget(req, "enable_thinking"); g_think = et && et->type == 1 && et->num; }
+-    double ti = now(); int n = build_prompt(msgs, jget(req, "tools"), ids, cap, img, &nimg, ierr, sizeof ierr); double img_s = now() - ti; int img_tok = 0;
++    perf_boost_begin();
++    int cap = strlen(body) + 4096 + MAXIMG * 4096; int *ids = malloc(sizeof *ids * (cap + AGENT_RULES_MAX + 8)); Img img[MAXIMG]; int nimg = 0; char ierr[400] = "";
++    focus=route(req,msgs,max);
++    g_think=strcmp(focus.effort,"off")!=0;
++    double ti=now();
++    int n=build_prompt(msgs,jget(req,"tools"),ids,cap,img,&nimg,ierr,sizeof ierr);
++    if(n>=0 && focus.automatic && n_ctx-n<(!strcmp(focus.effort,"high")?4096:1024)){
++        focus.effort="off";focus.automatic=0;g_think=0;
++        n=build_prompt(msgs,jget(req,"tools"),ids,cap,img,&nimg,ierr,sizeof ierr);
++    }
++    double img_s=now()-ti;int img_tok=0;
+@@ -605,6 +955,5 @@
+-    if (n < 0) { pthread_mutex_unlock(&eng_mu); char e[700], m[500]; jesc(m, sizeof m, (unsigned char *)ierr, strlen(ierr)); snprintf(e, sizeof e, "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\"}}", m); respond(fd, 400, "application/json", e); free(ids); jfree(req); return; }
+-    if (n + max > n_ctx) max = n_ctx - n;
+-    { char lp[512]; snprintf(lp, sizeof lp, "%s/last_request.json", dir); FILE *lf = fopen(lp, "w"); if (lf) { fputs(body, lf); fclose(lf); } }
+-    if (max < 1) { pthread_mutex_unlock(&eng_mu); char e[160]; snprintf(e, sizeof e, "{\"error\":{\"message\":\"conversation is longer than the %d-token context\"}}", n_ctx); respond(fd, 400, "application/json", e); free(ids); jfree(req); return; }
+-    Oai o = { .fd = fd, .stream = stream, .acap = 1024, .created = time(NULL), .t0 = now() }; o.all = malloc(o.acap); o.all[0] = 0; o.gen = malloc(4 * (max + 64));
+-    Run r = { .fd = fd, .on_toks = oai_toks, .on_status = oai_status, .u = &o };
++    if (n < 0) { perf_boost_end(); pthread_mutex_unlock(&eng_mu); char e[700], m[500]; jesc(m, sizeof m, (unsigned char *)ierr, strlen(ierr)); snprintf(e, sizeof e, "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\"}}", m); respond(fd, 400, "application/json", e); free(ids); jfree(req); return; }
++    if (max > n_ctx-n) max = n_ctx-n;
++    if (max < 1) { perf_boost_end(); pthread_mutex_unlock(&eng_mu); char e[160]; snprintf(e, sizeof e, "{\"error\":{\"message\":\"conversation is longer than the %d-token context\"}}", n_ctx); respond(fd, 400, "application/json", e); free(ids); jfree(req); return; }
++    Oai o = { .hidden=g_think && strcmp(focus.effort,"legacy"), .fd = fd, .stream = stream, .acap = 1024, .created = time(NULL), .t0 = now() }; o.all = malloc(o.acap); o.all[0] = 0; o.gen = malloc(4 * (max + 64));
++    Run r = { .fd = fd, .sse = stream, .on_toks = oai_toks, .on_status = oai_status, .u = &o };
+@@ -612,3 +961,5 @@
+-    int rc = engine_run(&r, ids, n, max, img, nimg);
+-    pthread_mutex_unlock(&eng_mu);
+-    if (rc == 0) {   // memo without the closing <|im_end|> (build_prompt adds <|im_end|>\n itself): re-sent history is then the engine's
++    last_active_s = now();
++    int rc = completion_run(&r,&o,ids,n,max,img,nimg);
++    last_active_s = now();
++    perf_boost_end();
++    if (rc == 0 && !g_think) {   // memo without the closing <|im_end|> (build_prompt adds <|im_end|>\n itself): re-sent history is then the engine's
+@@ -618,7 +969,3 @@
+-    fprintf(stderr, "chat: prompt %d tok (%d pictures, %d picture tokens, %.2fs to encode), gen %d tok, rc %d, prefill %.2fs, decode %.2fs, %s\n", n, nimg, img_tok, img_s, r.ngen, rc, r.prefill_s, r.decode_s, r.err);
+-    {   // every reply also goes to replies.log next to the server log, so a dropped connection never loses an answer
+-        char lp[512]; snprintf(lp, sizeof lp, "%s/replies.log", dir); FILE *lf = fopen(lp, "a");
+-        if (lf) { time_t now = time(NULL); char ts[32]; strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", localtime(&now));
+-                  fprintf(lf, "=== %s prompt %d tok, gen %d tok, prefill %.2fs, decode %.2fs, rc %d\n", ts, n, r.ngen, r.prefill_s, r.decode_s, rc);
+-                  if (o.all) fwrite(o.all, 1, o.alen, lf); fputs("\n", lf); fclose(lf); } }
+-    int stopped = o.ngen && o.gen[o.ngen - 1] == IM_END;
++    pthread_mutex_unlock(&eng_mu);
++    fprintf(stderr, "chat: prompt %d tok (%d pictures, %d picture tokens, %.2fs to encode), gen %d tok, rc %d, prefill %.2fs, decode %.2fs\n", n, nimg, img_tok, img_s, r.ngen, rc, r.prefill_s, r.decode_s);
++    int stopped = !o.hidden && o.ngen && o.gen[o.ngen - 1] == IM_END;
+@@ -626 +973 @@
+-    char extra[1024];
++    char extra[1536];
+@@ -628,2 +975,2 @@
+-             "\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.1f,\"prompt_cache_n\":%d,\"predicted_n\":%d,\"predicted_ms\":%.1f,\"predicted_per_second\":%.2f,\"tokens_per_pass\":%.2f,\"draft_n\":%d,\"draft_n_accepted\":%d,\"load_ms\":%.0f,\"image_n\":%d,\"image_tokens\":%d,\"image_encode_ms\":%.0f}",
+-             n, r.ngen, n + r.ngen, n, r.prefill_s * 1e3, r.n_reused, r.ngen, r.decode_s * 1e3, tps, tpp, r.drafted, r.accepted, r.load_s * 1e3, nimg, img_tok, img_s * 1e3);
++             "\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.1f,\"prompt_cache_n\":%d,\"predicted_n\":%d,\"predicted_ms\":%.1f,\"predicted_per_second\":%.2f,\"tokens_per_pass\":%.2f,\"draft_n\":%d,\"draft_n_accepted\":%d,\"load_ms\":%.0f,\"image_n\":%d,\"image_tokens\":%d,\"image_encode_ms\":%.0f,\"nfa_effort\":\"%s\",\"nfa_rules\":%d,\"nfa_thinking_tokens\":%d,\"nfa_budget_hit\":%d}",
++             n, r.ngen, n + r.ngen, n, r.prefill_s * 1e3, r.n_reused, r.ngen, r.decode_s * 1e3, tps, tpp, r.drafted, r.accepted, r.load_s * 1e3, nimg, img_tok, img_s * 1e3,focus.effort,focus.work+2*focus.code+4*focus.data+8*focus.audit+16*focus.format+32*focus.tool,o.hidden_count,o.forced);
+@@ -635 +982 @@
+-        if (g_think && !stream) {
++        if (g_think && !strcmp(focus.effort,"legacy") && !stream) {
+@@ -642 +989 @@
+-        Sb calls = { 0 }; size_t clen = o.alen; int ncall = parse_calls(o.all, &calls, &clen);
++        Sb calls = { 0 }; size_t clen = o.alen; int ncall = stopped ? parse_calls(o.all, &calls, &clen) : 0;
+@@ -672 +1019,2 @@
+-    if (n + max > n_ctx) max = n_ctx - n; if (max < 1) max = 1;
++    if (n < 1 || n >= n_ctx) { event(fd, "E no output budget"); event(fd, "X 1"); free(ids); return; }
++    if (max > n_ctx - n) max = n_ctx - n;
+@@ -675 +1023,3 @@
+-    Run r = { .fd = fd, .on_toks = dbg_toks, .on_status = dbg_status, .on_prefill = dbg_prefill, .u = &fd };
++    perf_boost_begin();
++    Run r = { .fd = fd, .sse = 1, .on_toks = dbg_toks, .on_status = dbg_status, .on_prefill = dbg_prefill, .u = &fd };
++    last_active_s = now();
+@@ -676,0 +1027,2 @@
++    last_active_s = now();
++    perf_boost_end();
+@@ -678 +1030 @@
+-    fprintf(stderr, "page chat: prompt %d tok, gen %d tok, rc %d, reused %d, prefill %.2fs, decode %.2fs, %s\n", n, r.ngen, rc, r.n_reused, r.prefill_s, r.decode_s, r.err);
++    fprintf(stderr, "page chat: prompt %d tok, gen %d tok, rc %d, reused %d, prefill %.2fs, decode %.2fs\n", n, r.ngen, rc, r.n_reused, r.prefill_s, r.decode_s);
+@@ -711 +1063 @@
+-    fprintf(stderr, "%s %s\n", meth, full);
++
+@@ -718 +1070,8 @@
+-    else if (!strcmp(meth, "GET") && (!strcmp(path, "/health") || !strcmp(path, "/v1/health"))) respond(c, 200, "application/json", "{\"status\":\"ok\"}");
++    else if (!strcmp(meth, "GET") && (!strcmp(path, "/health") || !strcmp(path, "/v1/health")))
++    {
++        pid_t pid = res_pid;  // Atomic snapshot keeps health responsive during inference.
++        char j[96];
++        snprintf(j, sizeof j, "{\"status\":\"ok\",\"mode\":\"%s\",\"resident\":%s}",
++                 agent_mode() ? "agent" : "chat", pid > 0 && kill(pid, 0) == 0 ? "true" : "false");
++        respond(c, 200, "application/json", j);
++    }
+@@ -752,0 +1112 @@
++    umask(0077);
+@@ -755,0 +1116,14 @@
++    const char *idle = getenv("NORDCHAT_IDLE_UNLOAD_SEC");
++    if (idle && *idle) {
++        char *end;
++        long seconds = strtol(idle, &end, 10);
++        if (!*end) idle_unload_sec = seconds;
++    }
++    last_active_s = now();
++    if(!ram_ok()){fprintf(stderr,"private tmpfs required\n");return 1;}
++    {
++        pthread_t th;
++        int rc = pthread_create(&th, NULL, idle_watchdog, NULL);
++        if (rc) { fprintf(stderr, "idle watchdog: %s\n", strerror(rc)); return 1; }
++        pthread_detach(th);
++    }

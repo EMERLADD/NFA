@@ -1,0 +1,33 @@
+--- a/nordchat.c
++++ b/nordchat.c
+@@ -388,0 +389 @@
++                 float temp, top_p; int top_k;
+@@ -459 +460 @@
+-        char *req = malloc(n * 8 + 64 + nimg * 700); int o = 0;
++        char *req = malloc(n * 8 + 160 + nimg * 700); int o = 0;
+@@ -460,0 +462 @@
++        if (r->temp > 0.0f) o += sprintf(req + o, "S %.4f %.4f %d\n", r->temp, r->top_p, r->top_k);
+@@ -1292 +1294 @@
+-        Run next={.part=2,.fd=r->fd,.sse=r->sse,.on_toks=r->on_toks,.on_status=r->on_status,.u=o};
++        Run next={.part=2,.fd=r->fd,.sse=r->sse,.on_toks=r->on_toks,.on_status=r->on_status,.u=o,.temp=r->temp,.top_p=r->top_p,.top_k=r->top_k};
+@@ -1305,0 +1308 @@
++    J *jt = jget(req, "temperature"), *jp = jget(req, "top_p"), *jk = jget(req, "top_k");
+@@ -1306,0 +1310,9 @@
++    float req_temp = 0.0f, req_top_p = 1.0f; int req_top_k = 0;
++    if (!agent_mode()) {
++        req_temp = (jt && jt->type == 2) ? (float)jt->num : 0.6f;
++        if (req_temp < 0.0f) req_temp = 0.0f; else if (req_temp > 2.0f) req_temp = 2.0f;
++        req_top_p = (jp && jp->type == 2) ? (float)jp->num : 0.9f;
++        if (req_top_p <= 0.0f || req_top_p > 1.0f) req_top_p = 0.9f;
++        req_top_k = (jk && jk->type == 2) ? (int)jk->num : 40;
++        if (req_top_k < 0) req_top_k = 0; else if (req_top_k > 256) req_top_k = 256;
++    }
+@@ -1325 +1337 @@
+-    Run r = { .fd = fd, .sse = stream, .on_toks = oai_toks, .on_status = oai_status, .u = &o };
++    Run r = { .fd = fd, .sse = stream, .on_toks = oai_toks, .on_status = oai_status, .u = &o, .temp = req_temp, .top_p = req_top_p, .top_k = req_top_k };
+@@ -1336 +1348 @@
+-    fprintf(stderr, "chat: prompt %d tok (%d pictures, %d picture tokens, %.2fs to encode), gen %d tok, rc %d, prefill %.2fs, decode %.2fs\n", n, nimg, img_tok, img_s, r.ngen, rc, r.prefill_s, r.decode_s);
++    fprintf(stderr, "chat: prompt %d tok (%d pictures, %d picture tokens, %.2fs to encode), gen %d tok, rc %d, prefill %.2fs, decode %.2fs, temp %.2f\n", n, nimg, img_tok, img_s, r.ngen, rc, r.prefill_s, r.decode_s, r.temp);
+@@ -1432 +1444 @@
+-                "\"context_length\":%d,\"architecture\":{\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]},\"supported_parameters\":[\"max_tokens\",\"tools\",\"tool_choice\"]}]}", n_ctx); respond(c, 200, "application/json", j); }
++                "\"context_length\":%d,\"architecture\":{\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]},\"supported_parameters\":[\"max_tokens\",\"temperature\",\"top_p\",\"top_k\",\"tools\",\"tool_choice\"]}]}", n_ctx); respond(c, 200, "application/json", j); }

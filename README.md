@@ -51,6 +51,16 @@ Requires ARM64 Android / Termux with `git`, `python3`, and `clang`. Fetch the [p
 ```sh
 git clone https://github.com/off-grid-ai/qwen4-phone.git ../qwen4-phone
 git -C ../qwen4-phone checkout --detach 1dab7b50e9cab87e40d03f0a99d724f884309c66
+python3 tools/build.py ../qwen4-phone ../nfa-server --server64 --test
+python3 tools/profile.py profiles/dimensity-9300-qwen4-64k/profile.env
+python3 tests/launch.py
+```
+
+**64K server build** produces a matched `nord` and `nordchat` pair with M5.2d, B6, M6.1, M6.2 sampling, Auto-Compact and M7-Guard. The launcher selects eight experts. Supply the weights and tokenizer separately. See [64K setup](docs/SERVER64.md) and the [M8 roadmap](docs/M8.md).
+
+The original 32K engine-only build remains available.
+
+```sh
 python3 tools/build.py ../qwen4-phone ../nfa-build --test
 python3 tools/profile.py profiles/dimensity-9300-qwen4-35b/profile.env
 ```
@@ -71,7 +81,7 @@ Optional I/O probe: `(cd ../nfa-build && ./probe_aio)` writes ~27 MiB of temp da
 
 ## Operations, Rollback & Power
 
-See [Dimensity 9300+ Profile](profiles/dimensity-9300-qwen4-35b/README.md) for model parameters and thermal limits. `tools/profile.py --rollback` generates legacy configs. Optional `sh tools/bypass-charging-mt6375.sh status` inspects MT6375 [charge_behaviour](https://docs.kernel.org/admin-guide/abi-testing.html) (keep system thermal/battery protections enabled).
+See [Dimensity 9300+ Profile](profiles/dimensity-9300-qwen4-35b/README.md) for model parameters and thermal limits. `tools/profile.py --rollback` generates legacy configs for the 32K profile. Optional `sh tools/bypass-charging-mt6375.sh status` inspects MT6375 [charge_behaviour](https://docs.kernel.org/admin-guide/abi-testing.html) (keep system thermal/battery protections enabled).
 
 ## Attribution & Release Audit
 

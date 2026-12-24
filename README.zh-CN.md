@@ -46,16 +46,26 @@ Profile-driven Flash-MoE inference, long-context memory architecture, and on-dev
 
 ## 构建与测试
 
-ARM64 Android / Termux，安装 Git、Python 3、Clang。先取得[固定版本上游](https://github.com/off-grid-ai/qwen4-phone/tree/1dab7b50e9cab87e40d03f0a99d724f884309c66)并阅读 [NOTICE](NOTICE)。以下命令从 NFA 根目录运行，使用两个新的仓库外目录。
+ARM64 Android / Termux，安装 Git、Python 3、Clang。先取得[固定版本上游](https://github.com/off-grid-ai/qwen4-phone/tree/1dab7b50e9cab87e40d03f0a99d724f884309c66)并阅读 [NOTICE](NOTICE)。以下命令从 NFA 根目录运行，为每次构建选择新的仓库外输出目录。
 
 ```sh
 git clone https://github.com/off-grid-ai/qwen4-phone.git ../qwen4-phone
 git -C ../qwen4-phone checkout --detach 1dab7b50e9cab87e40d03f0a99d724f884309c66
+python3 tools/build.py ../qwen4-phone ../nfa-server --server64 --test
+python3 tools/profile.py profiles/dimensity-9300-qwen4-64k/profile.env
+python3 tests/launch.py
+```
+
+**64K 服务构建** 生成配套的 `nord` 和 `nordchat`。构建链包含 M5.2d、B6、M6.1、M6.2 采样、Auto-Compact 和 M7-Guard。启动器固定为 8 专家。模型和分词器另备。参见 [64K 构建与启动](docs/SERVER64.md) 和 [M8 优化清单](docs/M8.md)。
+
+原有 32K 单引擎构建仍可使用。
+
+```sh
 python3 tools/build.py ../qwen4-phone ../nfa-build --test
 python3 tools/profile.py profiles/dimensity-9300-qwen4-35b/profile.env
 ```
 
-已有固定源码时只需第三行即可离线构建并运行 GDN、环形索引、快照与滑窗单测。构建器仅读取指定源文件，按 M4.4 基线 → M4.7 → M5.2 顺序应用零上下文补丁，每步核验 SHA-256。手工审阅可用 `git apply --stat patches/m47-aio-overlap.patch`。实际应用须用 `--unidiff-zero` 和匹配的源树。产物 `nord52` 按本机 CPU 编译，模型另备。
+已有固定源码时可用上面的 32K 命令离线构建并运行 GDN、环形索引、快照与滑窗单测。构建器仅读取指定源文件，按 M4.4 基线 → M4.7 → M5.2 顺序应用零上下文补丁，每步核验 SHA-256。手工审阅可用 `git apply --stat patches/m47-aio-overlap.patch`。实际应用须用 `--unidiff-zero` 和匹配的源树。产物 `nord52` 按本机 CPU 编译，模型另备。
 
 可选探针在目标文件系统的独立可写目录运行 `(cd ../nfa-build && ./probe_aio)`。它生成约 27 MiB 临时数据，执行 64 波 QD64 读取并检查非对齐与短尾。系统策略可能拒绝调用，请先在独立进程验证。
 
@@ -71,7 +81,7 @@ python3 tools/profile.py profiles/dimensity-9300-qwen4-35b/profile.env
 
 ## 运行、回滚与电源
 
-[设备配置说明](profiles/dimensity-9300-qwen4-35b/README.md)列出模型参数和温控要求。Profile 工具输出供外部监管程序使用的 JSON。调用方负责执行阈值与总长度限制。停止引擎后以 `--rollback` 生成旧调度、全索引和完整追赶配置，或切回保留的原引擎。固定滑窗只在测试中编译。
+[设备配置说明](profiles/dimensity-9300-qwen4-35b/README.md)列出模型参数和温控要求。Profile 工具输出供外部监管程序使用的 JSON。调用方负责执行阈值与总长度限制。32K 版本停止引擎后以 `--rollback` 生成旧调度、全索引和完整追赶配置，或切回保留的原引擎。固定滑窗只在测试中编译。
 
 可选 `sh tools/bypass-charging-mt6375.sh status` 查询驱动。仅适用于确认具备独立供电能力且暴露 [charge_behaviour](https://docs.kernel.org/admin-guide/abi-testing.html) 的 MT6375 设备。需节点读写权限。使用 `run` 前台监控，外接电源在线且电量高于 20% 才允许暂停充电。掉电、降至 20%、读数失效或常规退出时恢复 auto。强杀后用 `restore` 并检查读回值。驱动暂停充电不保证物理旁路，保持系统电池与热保护。此工具仅做过模拟节点测试。
 

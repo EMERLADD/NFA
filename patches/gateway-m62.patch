@@ -1,0 +1,33 @@
+--- a/nordchat.c
++++ b/nordchat.c
+@@ -397 +397 @@
+-                 float temp, top_p; int top_k;
++                 float temp, top_p, rep_pen, pres_pen; int top_k, n_experts;
+@@ -472 +472 @@
+-        if (r->temp > 0.0f) o += sprintf(req + o, "S %.4f %.4f %d\n", r->temp, r->top_p, r->top_k);
++        if (r->temp > 0.0f || r->n_experts > 0) o += sprintf(req + o, "S %.4f %.4f %d %d %.4f %.4f\n", r->temp, r->top_p, r->top_k, r->n_experts, r->rep_pen, r->pres_pen);
+@@ -1552 +1552 @@
+-        Run next={.part=2,.fd=r->fd,.sse=r->sse,.on_toks=r->on_toks,.on_status=r->on_status,.u=o,.temp=r->temp,.top_p=r->top_p,.top_k=r->top_k};
++        Run next={.part=2,.fd=r->fd,.sse=r->sse,.on_toks=r->on_toks,.on_status=r->on_status,.u=o,.temp=r->temp,.top_p=r->top_p,.rep_pen=r->rep_pen,.pres_pen=r->pres_pen,.top_k=r->top_k,.n_experts=r->n_experts};
+@@ -1566,0 +1567 @@
++    J *jrp = jget(req, "repeat_penalty"), *jpp = jget(req, "presence_penalty");
+@@ -1568 +1569 @@
+-    float req_temp = 0.0f, req_top_p = 1.0f; int req_top_k = 0;
++    float req_temp = 0.0f, req_top_p = 1.0f, req_rep = 1.0f, req_pres = 0.0f; int req_top_k = 0, req_experts = 8;
+@@ -1569,0 +1571,2 @@
++        const char *ct = getenv("NFA_CHAT_TOPK");
++        req_experts = (ct && atoi(ct) >= 1 && atoi(ct) <= 8) ? atoi(ct) : 4;
+@@ -1575,0 +1579,4 @@
++        req_rep = (jrp && jrp->type == 2) ? (float)jrp->num : 1.08f;
++        if (req_rep < 1.0f) req_rep = 1.0f; else if (req_rep > 1.5f) req_rep = 1.5f;
++        req_pres = (jpp && jpp->type == 2) ? (float)jpp->num : 0.35f;
++        if (req_pres < 0.0f) req_pres = 0.0f; else if (req_pres > 2.0f) req_pres = 2.0f;
+@@ -1596 +1603 @@
+-    Run r = { .fd = fd, .sse = stream, .on_toks = oai_toks, .on_status = oai_status, .u = &o, .temp = req_temp, .top_p = req_top_p, .top_k = req_top_k };
++    Run r = { .fd = fd, .sse = stream, .on_toks = oai_toks, .on_status = oai_status, .u = &o, .temp = req_temp, .top_p = req_top_p, .rep_pen = req_rep, .pres_pen = req_pres, .top_k = req_top_k, .n_experts = req_experts };
+@@ -1607 +1614 @@
+-    fprintf(stderr, "chat: prompt %d tok (%d pictures, %d picture tokens, %.2fs to encode), gen %d tok, rc %d, prefill %.2fs, decode %.2fs, temp %.2f\n", n, nimg, img_tok, img_s, r.ngen, rc, r.prefill_s, r.decode_s, r.temp);
++    fprintf(stderr, "chat: prompt %d tok (%d pictures, %d picture tokens, %.2fs to encode), gen %d tok, rc %d, prefill %.2fs, decode %.2fs, temp %.2f, topk %d, rpen %.2f, ppen %.2f\n", n, nimg, img_tok, img_s, r.ngen, rc, r.prefill_s, r.decode_s, r.temp, r.n_experts, r.rep_pen, r.pres_pen);
+@@ -1705 +1712 @@
+-                "\"context_length\":%d,\"architecture\":{\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]},\"supported_parameters\":[\"max_tokens\",\"temperature\",\"top_p\",\"top_k\",\"tools\",\"tool_choice\"]}]}", n_ctx); respond(c, 200, "application/json", j); }
++                "\"context_length\":%d,\"architecture\":{\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]},\"supported_parameters\":[\"max_tokens\",\"temperature\",\"top_p\",\"top_k\",\"repeat_penalty\",\"presence_penalty\",\"tools\",\"tool_choice\"]}]}", n_ctx); respond(c, 200, "application/json", j); }

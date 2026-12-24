@@ -1,0 +1,134 @@
+--- /dev/null
++++ b/nord/budget.h
+@@ -0,0 +1,18 @@
++#pragma once
++#include "nord.h"
++#include <stdlib.h>
++static inline int reply_budget(int lim,int n,int requested) {
++    if (n<1 || n>=lim || requested<1) return 0;
++    return requested<lim-n ? requested : lim-n;
++}
++static inline int ps_capacity(int ctx) {
++    const char *v=getenv("NFA_PS_MAX_POS");
++    if (!v || !*v) return ctx<16384 ? ctx : 16384;
++    char *end;
++    long n=strtol(v,&end,10);
++    return *end || n<0 ? 0 : n<ctx ? (int)n : ctx;
++}
++static inline int ps_point(int n,int keep,int cap) {
++    int a=(n-1)/NORD_MAXV*NORD_MAXV;
++    return a>0 && a>=keep && a<=cap ? a : -1;
++}
+--- /dev/null
++++ b/nord/serve_input.h
+@@ -0,0 +1,54 @@
++// Single reader for G/I lines and in-flight X. A pipe read may contain both
++// the end of G and X, or the start of the next request. Keep that lookahead.
++#pragma once
++#include <errno.h>
++#include <poll.h>
++#include <unistd.h>
++#include <stdlib.h>
++#include <string.h>
++
++static char pending[8192];
++static size_t buffered;
++
++static int serve_fill(void) {
++    ssize_t n;
++    do n = read(STDIN_FILENO, pending + buffered, sizeof pending - buffered);
++    while (n < 0 && errno == EINTR);
++    if (n <= 0) return 0;
++    buffered += n;
++    return 1;
++}
++static void serve_consume(size_t n) {
++    buffered -= n;
++    memmove(pending, pending + n, buffered);
++}
++static int serve_line(char **line, size_t *cap) {
++    size_t used = 0;
++    while (buffered || serve_fill()) {
++        char *end = memchr(pending, '\n', buffered);
++        size_t n = end ? (size_t)(end - pending) + 1 : buffered;
++        if (used + n + 1 > *cap) {
++            *cap = (used + n + 1) * 2;
++            char *p = realloc(*line, *cap);
++            if (!p) return 0;
++            *line = p;
++        }
++        memcpy(*line + used, pending, n);
++        used += n;
++        serve_consume(n);
++        if (end) { (*line)[used] = 0; return 1; }
++    }
++    return 0;
++}
++static int serve_cancelled(void) {
++    while (buffered < 2) {
++        struct pollfd p = { .fd = STDIN_FILENO, .events = POLLIN };
++        int ready;
++        do ready = poll(&p, 1, 0); while (ready < 0 && errno == EINTR);
++        if (ready <= 0) return ready < 0;
++        if (!serve_fill()) return 1;
++    }
++    if (memcmp(pending, "X\n", 2)) return 0;
++    serve_consume(2);
++    return 1;
++}
+--- a/nord/main.c
++++ b/nord/main.c
+@@ -45,0 +46 @@
++#include "serve_input.h"
+@@ -267 +268 @@
+-        while (getline(&line, &linecap, stdin) > 0) {
++        while (serve_line(&line, &linecap)) {
+@@ -321,0 +323,2 @@
++            int cancelled = 0, last_start = keep;
++            double last_batch = tp;
+@@ -322,0 +326 @@
++                if (serve_cancelled()) { cancelled = 1; goto reset_request; }
+@@ -338 +342 @@
+-                    if (dm) { if (drafter_mtp_prefill(dm, in, i)) goto invalid_forward; x->mt = drafter_mtp_save(dm, x->mt, x->cap); }
++                    if (dm) { if (drafter_mtp_prefill(dm, in, i)) goto reset_request; x->mt = drafter_mtp_save(dm, x->mt, x->cap); }
+@@ -345,0 +350 @@
++                if (serve_cancelled()) { cancelled = 1; goto reset_request; }
+@@ -350 +355,5 @@
+-                if (forward(&m, st, in + i, b, i + b >= n ? logits : NULL, false)) goto invalid_forward;   // logits of the last chunk only
++                last_batch = now_sec();
++                last_start = i;
++                if (i == keep && n >= 1024)
++                    fprintf(stderr, "serve: prefill n=%d start=%d batch=%d mono=%.6f\n", n, i, b, last_batch);
++                if (forward(&m, st, in + i, b, i + b >= n ? logits : NULL, false)) goto reset_request;   // logits of the last chunk only
+@@ -352 +361 @@
+-                if (dm && dm->observe(dm, in + i, st->h_out, i, b)) goto invalid_forward;
++                if (dm && dm->observe(dm, in + i, st->h_out, i, b)) goto reset_request;
+@@ -364 +373 @@
+-            if (dm && drafter_mtp_prefill(dm, in, n)) goto invalid_forward;   // MTP catch-up after the first token is out
++            if (dm && drafter_mtp_prefill(dm, in, n)) goto reset_request;   // MTP catch-up after the first token is out
+@@ -369,2 +378 @@
+-                { struct pollfd pf = { 0, POLLIN, 0 }; char cl[16];   // X from the server = the client left: stop this reply now
+-                  if (poll(&pf, 1, 0) > 0 && (!fgets(cl, sizeof cl, stdin) || cl[0] == 'X')) break; }
++                if (serve_cancelled()) break;
+@@ -387 +395 @@
+-                if (nd < 0) goto invalid_forward;
++                if (nd < 0) goto reset_request;
+@@ -393 +401 @@
+-                st->spec = nd > 0; if (forward(&m, st, vin, nd + 1, logits, nd > 0)) goto invalid_forward; st->spec = 0;
++                st->spec = nd > 0; if (forward(&m, st, vin, nd + 1, logits, nd > 0)) goto reset_request; st->spec = 0;
+@@ -418 +426 @@
+-                if (dm && dm->observe(dm, ctxt + P0, st->h_out, P0, a)) goto invalid_forward;
++                if (dm && dm->observe(dm, ctxt + P0, st->h_out, P0, a)) goto reset_request;
+@@ -428 +436,4 @@
+-invalid_forward:
++reset_request:
++            if (cancelled)
++                fprintf(stderr, "serve: cancel prefill n=%d last=%d past=%d batch_start=%.6f mono=%.6f\n",
++                        n, last_start, st->n_past, last_batch, now_sec());
+@@ -431 +442 @@
+-            len = kv_clean = prev_nimg = ps.len = ss.len = 0;
++            len = kv_clean = nord_nimg = prev_nimg = ps.len = ss.len = 0;
+@@ -435 +446,2 @@
+-            puts("E invalid forward range\nD 0 0 0 0 0"); fflush(stdout);
++            if (!cancelled) puts("E invalid forward range");
++            puts("D 0 0 0 0 0"); fflush(stdout);

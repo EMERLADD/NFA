@@ -5,7 +5,7 @@ LICENSE covers original NFA contributions only. All third-party rights
 remain with their respective holders. Model weights are obtained separately.
 
 Engine dependency and patch provenance
-off-grid-ai/qwen4-phone (nord and nvqb)
+off-grid-ai/qwen4-phone (nord, nvqb and chat/nordchat.c)
 https://github.com/off-grid-ai/qwen4-phone/tree/1dab7b50e9cab87e40d03f0a99d724f884309c66/engine
 The Git diffs target this revision. Removed lines and any retained upstream
 expressions belong to the upstream authors. No general engine license was

@@ -1,0 +1,118 @@
+--- a/nord/main.c
++++ b/nord/main.c
+@@ -47,0 +48,57 @@
++#include <time.h>
++
++static uint64_t sample_next_u64(uint64_t *s) {
++    uint64_t x = *s;
++    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
++    *s = x;
++    return x * 2685821657736338717ULL;
++}
++static int nord_sample_row(const float *logits, int V, float temp, float top_p, int top_k,
++                           const int *hist, int hlen, float rep_pen, float pres_pen, uint64_t *rng) {
++    if (temp <= 1e-5f) return nord_argmax(logits, V);
++    int K = (top_k > 0 && top_k <= 256) ? top_k : 64;
++    if (K > V) K = V;
++    float vals[256]; int ids[256];
++    int n = 0, min_i = 0; float min_v = 1e30f;
++    for (int i = 0; i < V; i++) {
++        float v = logits[i];
++        if (n < K) {
++            vals[n] = v; ids[n] = i;
++            if (v < min_v) { min_v = v; min_i = n; }
++            n++;
++        } else if (v > min_v) {
++            vals[min_i] = v; ids[min_i] = i;
++            min_v = vals[0]; min_i = 0;
++            for (int j = 1; j < K; j++) if (vals[j] < min_v) { min_v = vals[j]; min_i = j; }
++        }
++    }
++    if (hist && hlen > 0 && (rep_pen > 1.0f || pres_pen > 0.0f)) {
++        int start = hlen > 256 ? hlen - 256 : 0;
++        for (int i = 0; i < n; i++) {
++            int tid = ids[i], seen = 0;
++            for (int h = start; h < hlen; h++) if (hist[h] == tid) { seen = 1; break; }
++            if (seen) {
++                if (rep_pen > 1.0f) vals[i] = vals[i] > 0.0f ? vals[i] / rep_pen : vals[i] * rep_pen;
++                if (pres_pen > 0.0f) vals[i] -= pres_pen;
++            }
++        }
++    }
++    for (int i = 1; i < n; i++) {
++        float tv = vals[i]; int ti = ids[i], j = i - 1;
++        while (j >= 0 && vals[j] < tv) { vals[j + 1] = vals[j]; ids[j + 1] = ids[j]; j--; }
++        vals[j + 1] = tv; ids[j + 1] = ti;
++    }
++    float max_v = vals[0], sum = 0.0f;
++    for (int i = 0; i < n; i++) { vals[i] = expf((vals[i] - max_v) / temp); sum += vals[i]; }
++    if (!(sum > 0.0f)) return ids[0];
++    int cut = n;
++    if (top_p > 0.0f && top_p < 1.0f) {
++        float acc = 0.0f, thresh = top_p * sum;
++        for (int i = 0; i < n; i++) { acc += vals[i]; if (acc >= thresh) { cut = i + 1; break; } }
++        sum = acc;
++    }
++    float u = (float)((sample_next_u64(rng) >> 11) * (1.0 / 9007199254740992.0)) * sum;
++    float acc = 0.0f;
++    for (int i = 0; i < cut; i++) { acc += vals[i]; if (acc >= u) return ids[i]; }
++    return ids[cut - 1];
++}
+@@ -269,0 +327,5 @@
++        const int base_expert_used = m.n_expert_used;
++        float req_temp = 0.0f, req_top_p = 1.0f, req_rep = 1.0f, req_pres = 0.0f;
++        int req_top_k = 0, req_experts = 0;
++        struct timespec sr_ts; clock_gettime(CLOCK_MONOTONIC, &sr_ts);
++        uint64_t srng = ((uint64_t)sr_ts.tv_nsec ^ ((uint64_t)sr_ts.tv_sec << 32) ^ ((uint64_t)getpid() * 0x9e3779b97f4a7c15ULL)) | 1ULL;
+@@ -270,0 +333,12 @@
++            if (line[0] == 'S' && line[1] == ' ') {   // optional sampling + expert count + penalties: S <temp> <top_p> <top_k> [n_experts] [rep_pen] [pres_pen]
++                float t = 0.0f, p = 1.0f, rp = 1.0f, pp = 0.0f; int k = 0, ex = 0;
++                if (sscanf(line + 2, "%f %f %d %d %f %f", &t, &p, &k, &ex, &rp, &pp) >= 1) {
++                    req_temp = t > 0.0f ? (t > 2.0f ? 2.0f : t) : 0.0f;
++                    req_top_p = (p > 0.0f && p <= 1.0f) ? p : 1.0f;
++                    req_top_k = (k >= 0 && k <= 256) ? k : 40;
++                    req_experts = (ex >= 1 && ex <= m.n_expert) ? ex : 0;
++                    req_rep = (rp >= 1.0f && rp <= 1.5f) ? rp : 1.0f;
++                    req_pres = (pp >= 0.0f && pp <= 2.0f) ? pp : 0.0f;
++                }
++                continue;
++            }
+@@ -279,0 +354,11 @@
++            float s_temp = req_temp, s_top_p = req_top_p, s_rep = req_rep, s_pres = req_pres;
++            int s_top_k = req_top_k;
++            int want_ex = req_experts > 0 ? req_experts : base_expert_used;
++            req_temp = 0.0f; req_top_p = 1.0f; req_rep = 1.0f; req_pres = 0.0f; req_top_k = 0; req_experts = 0;
++            if (want_ex != m.n_expert_used) {
++                m.n_expert_used = want_ex;
++                len = kv_clean = ps.len = ss.len = 0;
++                state_reset(&m, st);
++                if (dm) drafter_mtp_clear(dm);
++                reset52d();
++            }
+@@ -373 +458,2 @@
+-            int tok = nord_argmax(logits, V), ngot = 1, passes = 0, drafted = 0, accepted = 0;
++            int tok = s_temp > 0.0f ? nord_sample_row(logits, V, s_temp, s_top_p, s_top_k, ctxt, len, s_rep, s_pres, &srng) : nord_argmax(logits, V);
++            int ngot = 1, passes = 0, drafted = 0, accepted = 0;
+@@ -409,6 +495,16 @@
+-                nord_argmax_rows(logits, V, nd + 1, winners);
+-                for (int i = 0; i <= nd; i++) {
+-                    int p = winners[i]; a = i + 1;
+-                    ctxt[len++] = p; ngot++; tok = p;
+-                    if (i < nd && p == draft[i]) { accepted++; if (p == stop || ngot >= max) break; continue; }
+-                    break;
++                if (s_temp <= 0.0f) {
++                    nord_argmax_rows(logits, V, nd + 1, winners);
++                    for (int i = 0; i <= nd; i++) {
++                        int p = winners[i]; a = i + 1;
++                        ctxt[len++] = p; ngot++; tok = p;
++                        if (i < nd && p == draft[i]) { accepted++; if (p == stop || ngot >= max) break; continue; }
++                        break;
++                    }
++                } else {
++                    for (int i = 0; i <= nd; i++) {
++                        int p = nord_sample_row(logits + (size_t)i * V, V, s_temp, s_top_p, s_top_k, ctxt, len, s_rep, s_pres, &srng);
++                        winners[i] = p; a = i + 1;
++                        ctxt[len++] = p; ngot++; tok = p;
++                        if (i < nd && p == draft[i]) { accepted++; if (p == stop || ngot >= max) break; continue; }
++                        break;
++                    }
