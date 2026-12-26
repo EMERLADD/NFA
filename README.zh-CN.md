@@ -77,6 +77,7 @@ python3 tools/profile.py profiles/dimensity-9300-qwen4-35b/profile.env
 - **ARMv9 I8MM (`SMMLA`) 实机取舍**。单核纯算子提速 +45%～72%，但解码小批（`N ≤ 11`）切 `SMMLA` 反而小幅掉速。最终在 **M6.1** 中改为仅对预填（`N ≥ 16`）启用 `SMMLA` + 长追加并行预读，成功实现 `live +1024` 提速 **+14.85%** 且解码无回退。
 - **Root 域 `io_uring` vs `Linux AIO`**。独立 O_DIRECT 探针在 QD=8～32 上 `io_uring` 比 `Linux AIO` 快 +9.7%～12.9%（峰值 3,416 MiB/s）；但在充裕空闲内存（~6 GiB）的真实解码下，大多数波次仅缺页 1～3 个专家（95%+ 已在页缓存），`io_uring` 反而拖慢解码 10%～20%。线上保留 `Linux AIO`。
 - **视觉编码器（`nordvis`）GPU vs 4 核 CPU**。在 Mali-G720 上跑通完整 Vulkan 视觉编码（112 个矩阵乘全上 GPU，零 NaN/Inf），但含冷启动墙钟 13.69～13.93 s 仍慢于直接放宽至 **4 核 A720（10.76～10.80 s，比原 2 核快 1.95× 且逐字节零损）**。线上采用 4 核 A720。
+- **静态热专家常驻（`--nvq-hot 1` vs `16` vs `32`）与采样跳过 MTP**。在精简定制 Android 14（常驻后仍有 ~5.6 GiB 可用内存）上，将 `--nvq-hot` 从 `1` 升至 `32` 多锁页 **+998 MiB**（`VmLck 3,707 → 4,704 MiB`，`VmSwap = 0`，`MemAvailable ≥ 5,008 MiB`），中文贪心解码 **+18.4%**（`5.80 → 6.87 t/s`）、中文温度采样 CHAT 解码 **+28.8%**（`6.73 → 8.67 t/s`，热态可达 `11.38 t/s`），Python 贪心仅微降 `-5.8%`（`15.94 → 15.02 t/s`）；中间档 `16` 三题均慢（`5.30 / 12.92 / 6.57 t/s`）。此外，在 `temperature > 0` 采样模式关闭贪心 MTP 草稿，消除了 16.3% 低命中拖累（冷态 `5.40 → 6.66 t/s`，**+23.3%**）。内存紧张设备建议保持 `--nvq-hot 1`，空闲内存 >5 GiB 时可启用 `--nvq-hot 32`。
 - **Android 15 与 seccomp**。[Android 应用过滤策略](https://security.googleblog.com/2023/06/learnings-from-kctf-vrps-42-linux.html)限制 io_uring。目标执行环境实测传统 Linux AIO 可用，QD64 首次轮询仍有在途请求。不同进程域和文件系统要各自验证。
 
 ## 运行、回滚与电源
@@ -89,4 +90,4 @@ python3 tools/profile.py profiles/dimensity-9300-qwen4-35b/profile.env
 
 感谢 [off-grid-ai/qwen4-phone](https://github.com/off-grid-ai/qwen4-phone) 的 nord 与 nvqb 引擎、[IPADS-SAI/Mobiinfer-Android](https://github.com/IPADS-SAI/Mobiinfer-Android) 的端侧专家调度研究，以及 [MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV) 的 KV 存储研究。
 
-[MIT](LICENSE) 仅覆盖 NFA 原创贡献。固定版上游未找到明确的通用引擎许可，补丁中有上游删行和改写片段，发布前须确认相应授权。详见 [NOTICE](NOTICE)。运行 `python3 tools/audit_privacy.py` 扫描发布白名单和 Git 索引。
+[MIT + No Capture License (MITNC-1.1)](LICENSE)（源可用协议，`LicenseRef-MITNC-1.1`）仅覆盖 NFA 原创贡献。固定版上游未找到明确的通用引擎许可，补丁中有上游删行和改写片段，发布前须确认相应授权。详见 [NOTICE](NOTICE)。运行 `python3 tools/audit_privacy.py` 扫描发布白名单和 Git 索引。
